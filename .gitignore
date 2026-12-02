@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# 実行時に生成されるもの
+out/
+*.srt
+*.vtt
+
+# 大きい外部バイナリ（各自で用意する）
+speech.exe
+speech.dll
+ffmpeg.exe
+ffprobe.exe
+*.gguf
+*.bin
+models/
+
+# エディタ / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

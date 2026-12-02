@@ -1,0 +1,1182 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+haas-whisper-bridge: faster-whisper-xxl 互換のコマンドラインを装い、
+内部で speech.cpp の Haas-ja-v1.0 を使って日本語字幕を生成するブリッジ。
+
+Amatsukaze (rigaya 改造版) の「Whisper のパス」には、このスクリプトではなく
+同じフォルダにある haas-whisper.exe を指定する。
+(Amatsukaze は CreateProcess で直接起動するため、.bat は指定できない)
+
+Amatsukaze からの呼び出し例:
+  faster-whisper-xxl.exe "in.aac" --output_dir "out" -f srt vtt \
+      --model large-v3-turbo --language ja
+
+処理の流れ:
+  1. ffmpeg で入力音声を 16kHz mono WAV に変換
+  2. (任意) 音量正規化
+       - speech vad で発話区間を検出 (低しきい値)
+       - 区間ごとの RMS を目標値まで持ち上げる (ピーク制限つき)
+       - 区間外の無音・暗騒音は増幅しない
+     これにより「Haas で極端に小さい発話が丸ごと抜ける」のを防ぐ。
+  3. speech asr haas-ja-v1.0 --vad silero-vad --timestamps で TSV 取得
+     (TSV形式: ファイル名 \t 開始秒 \t 終了秒 \t テキスト)
+  4. 近接キューを軽くマージして SRT / VTT を --output_dir に書き出す
+  5. 成功時は終了コード 0 (Amatsukaze は終了コードを厳密にチェックする)
+
+設定は haas-whisper.ini、環境変数、コマンドラインの順で上書きできる。
+  HAAS_BRIDGE_NORMALIZE=off|weak|medium|strong|max
+  HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG, HAAS_BRIDGE_MODEL,
+  HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG, HAAS_BRIDGE_VAD_THRESHOLD,
+  HAAS_BRIDGE_CONFIG, HAAS_BRIDGE_KEEP_TEMP
+"""
+
+from __future__ import annotations
+
+import configparser
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+import wave
+from array import array
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+APP_NAME = "haas-whisper-bridge"
+APP_VERSION = "1.1.0"
+
+# Amatsukaze と同じく、子プロセスのコンソールを出さない
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+# 正規化レベル: (発話区間の目標 RMS [dBFS], 最大持ち上げ量 [dB])
+# target を下回る区間だけを持ち上げ、大きい区間は減衰させない。
+LEVELS = {
+    "weak":   (-26.0, 12.0),
+    "medium": (-22.0, 18.0),
+    "strong": (-18.0, 24.0),
+    "max":    (-14.0, 36.0),
+}
+LEVEL_ALIASES = {
+    "off": "off", "none": "off", "0": "off", "なし": "off", "無効": "off",
+    "weak": "weak", "1": "weak", "弱": "weak", "弱め": "weak",
+    "medium": "medium", "2": "medium", "中": "medium", "標準": "medium",
+    "strong": "strong", "3": "strong", "強": "strong", "強め": "strong",
+    "max": "max", "4": "max", "最強": "max", "最大": "max",
+}
+
+KNOWN_FORMATS = {"srt", "vtt", "txt"}
+
+AUDIO_VIDEO_EXTS = {
+    ".wav", ".aac", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wma",
+    ".ts", ".m2ts", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v",
+}
+
+# faster-whisper-xxl 側の「値を1つ取る」オプション。
+# これらは読み捨てる。Amatsukaze は入力を先頭に置くので、
+# 未知オプションの値が入力ファイルと誤認されることは実質ない。
+VALUE_OPTIONS = {
+    "--model", "-m", "--language", "-l", "--device", "--compute_type",
+    "--compute-type", "--beam_size", "--beam-size", "--best_of",
+    "--patience", "--length_penalty", "--temperature", "--task",
+    "--threads", "--batch_size", "--batch-size", "--chunk_length",
+    "--chunk-length", "--initial_prompt", "--prefix", "--suppress_tokens",
+    "--max_initial_timestamp", "--prepend_punctuations",
+    "--append_punctuations", "--vad_parameters", "--vad-parameters",
+    "--output_format", "--output-format",
+}
+
+# audioop は Python 3.13 で削除されたため、無い場合は純 Python で代用する。
+try:
+    import audioop as _audioop  # type: ignore
+except Exception:  # pragma: no cover - Python 3.13+
+    _audioop = None
+
+
+class BridgeError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# 基本ユーティリティ
+# ---------------------------------------------------------------------------
+
+def base_dir() -> str:
+    if getattr(sys, "frozen", False):  # PyInstaller など
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def setup_stdio() -> None:
+    """Amatsukaze 側が UTF-8 ログを期待するので、標準出力を UTF-8 にする。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore
+        except Exception:
+            pass
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def warn(msg: str) -> None:
+    print("warning: " + msg, file=sys.stderr, flush=True)
+
+
+def eprint(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def fmt_num(x: float) -> str:
+    return ("%.3f" % x).rstrip("0").rstrip(".")
+
+
+def parse_bool(value: Optional[str], default: bool = False) -> bool:
+    if value is None:
+        return default
+    v = value.strip().lower()
+    if v in ("1", "true", "yes", "on", "y", "有効", "はい"):
+        return True
+    if v in ("0", "false", "no", "off", "n", "無効", "いいえ"):
+        return False
+    return default
+
+
+def normalize_level_name(value: Optional[str]) -> str:
+    v = (value or "").strip().strip("\"'").lower()
+    if v in LEVEL_ALIASES:
+        return LEVEL_ALIASES[v]
+    raise BridgeError(
+        "正規化レベルが不正です: %r (off / weak / medium / strong / max)" % value)
+
+
+def clean_path(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        v = v[1:-1]
+    return v or None
+
+
+def resolve_tool_path(value: Optional[str], base: str) -> Optional[str]:
+    """設定ファイル内の相対パスを、設定ファイルのあるフォルダ基準で解決する。"""
+    p = clean_path(value)
+    if not p:
+        return None
+    if os.path.isabs(p):
+        return p
+    candidate = os.path.join(base, p)
+    if os.path.isfile(candidate):
+        return os.path.abspath(candidate)
+    if os.sep in p or (os.altsep and os.altsep in p):
+        return os.path.abspath(candidate)
+    # "speech.exe" のようなコマンド名は PATH 検索に任せる
+    return p
+
+
+def percentile(sorted_values: List[float], p: float) -> float:
+    if not sorted_values:
+        return -120.0
+    idx = int(len(sorted_values) * p)
+    idx = max(0, min(len(sorted_values) - 1, idx))
+    return sorted_values[idx]
+
+
+# ---------------------------------------------------------------------------
+# PCM 操作 (16bit mono)
+# ---------------------------------------------------------------------------
+
+def _pcm_array(fragment: bytes) -> array:
+    a = array("h")
+    a.frombytes(fragment)
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a
+
+
+def _array_bytes(a: array) -> bytes:
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a.tobytes()
+
+
+def pcm_rms(fragment: bytes) -> int:
+    if not fragment:
+        return 0
+    if _audioop is not None:
+        return _audioop.rms(fragment, 2)
+    a = _pcm_array(fragment)
+    if not a:
+        return 0
+    return int(math.sqrt(sum(x * x for x in a) / len(a)))
+
+
+def pcm_peak(fragment: bytes) -> int:
+    if not fragment:
+        return 0
+    if _audioop is not None:
+        return _audioop.max(fragment, 2)
+    a = _pcm_array(fragment)
+    return max((abs(x) for x in a), default=0)
+
+
+def pcm_mul(fragment: bytes, factor: float) -> bytes:
+    if not fragment:
+        return fragment
+    if _audioop is not None:
+        return _audioop.mul(fragment, 2, factor)
+    a = _pcm_array(fragment)
+    for i, x in enumerate(a):
+        y = int(x * factor)
+        if y > 32767:
+            y = 32767
+        elif y < -32768:
+            y = -32768
+        a[i] = y
+    return _array_bytes(a)
+
+
+def pcm_fade(fragment: bytes, sample_rate: int, ms: float = 15.0) -> bytes:
+    """区間の継ぎ目でクリックが出ないように、前後を短くフェードする。"""
+    if not fragment:
+        return fragment
+    a = _pcm_array(fragment)
+    k = min(len(a) // 2, int(sample_rate * ms / 1000.0))
+    if k <= 0:
+        return fragment
+    for i in range(k):
+        g = i / float(k)
+        a[i] = int(a[i] * g)
+        a[-1 - i] = int(a[-1 - i] * g)
+    return _array_bytes(a)
+
+
+def db_from_rms(rms: int) -> float:
+    if rms <= 0:
+        return -120.0
+    return 20.0 * math.log10(rms / 32768.0)
+
+
+def frame_db_list(fragment: bytes, sample_rate: int,
+                  frame_ms: float = 20.0, hop_ms: float = 10.0) -> List[float]:
+    """20ms フレームの RMS を dBFS で返す。"""
+    frame = max(1, int(sample_rate * frame_ms / 1000.0))
+    hop = max(1, int(sample_rate * hop_ms / 1000.0))
+    frame_bytes = frame * 2
+    hop_bytes = hop * 2
+    out: List[float] = []
+    for i in range(0, max(0, len(fragment) - frame_bytes + 1), hop_bytes):
+        out.append(db_from_rms(pcm_rms(bytes(fragment[i:i + frame_bytes]))))
+    return out
+
+
+def active_rms_db(fragment: bytes, sample_rate: int) -> float:
+    """無音を除いた「発話らしい部分」の RMS。"""
+    vals = frame_db_list(fragment, sample_rate, 20.0, 20.0)
+    vals = [v for v in vals if v > -110.0]
+    if not vals:
+        return -120.0
+    # クリックなどに引っ張られないよう、90 パーセンタイルを基準にする
+    ref = percentile(sorted(vals), 0.90)
+    keep = [v for v in vals if v >= ref - 20.0]
+    if not keep:
+        keep = vals
+    power = sum(10.0 ** (v / 10.0) for v in keep) / len(keep)
+    return 10.0 * math.log10(power) if power > 0 else -120.0
+
+
+# ---------------------------------------------------------------------------
+# 設定
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Config:
+    speech: Optional[str] = None
+    ffmpeg: Optional[str] = None
+    model: str = "haas-ja-v1.0"
+    vad_model: str = "silero-vad"
+    max_speech_duration: float = 10.0
+    vad_threshold: float = 0.5
+    device: str = ""
+    threads: int = 0
+
+    merge: bool = True
+    merge_gap: float = 0.30
+    merge_max_chars: int = 40
+
+    normalize: str = "off"
+    normalize_engine: str = "auto"       # auto / vad / energy / none
+    normalize_vad_threshold: float = 0.15
+    normalize_min_speech_ms: int = 100
+    normalize_min_silence_ms: int = 250
+    normalize_pad_ms: int = 150
+    highpass_hz: int = 60
+    global_fallback: bool = True
+    energy_floor_db: float = -95.0
+
+    formats: List[str] = field(default_factory=list)
+    keep_temp: bool = False
+    config_path: Optional[str] = None
+
+
+@dataclass
+class CliOptions:
+    inputs: List[str] = field(default_factory=list)
+    output_dir: Optional[str] = None
+    formats: List[str] = field(default_factory=list)
+    normalize: Optional[str] = None
+    config: Optional[str] = None
+    show_help: bool = False
+    show_version: bool = False
+
+
+def default_config_path() -> str:
+    here = base_dir()
+    for p in (os.path.join(here, "haas-whisper.ini"),
+              os.path.join(os.getcwd(), "haas-whisper.ini")):
+        if os.path.isfile(p):
+            return p
+    return os.path.join(here, "haas-whisper.ini")
+
+
+def parse_args(argv: List[str]) -> CliOptions:
+    cli = CliOptions()
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            cli.show_help = True
+        elif a in ("--version", "-V"):
+            cli.show_version = True
+        elif a == "--config":
+            i += 1
+            if i < len(argv):
+                cli.config = argv[i]
+        elif a.startswith("--config="):
+            cli.config = a.split("=", 1)[1]
+        elif a in ("--normalize", "--haas-normalize", "--normalize-level"):
+            i += 1
+            if i < len(argv):
+                cli.normalize = argv[i]
+        elif (a.startswith("--normalize=") or a.startswith("--haas-normalize=")
+              or a.startswith("--normalize-level=")):
+            cli.normalize = a.split("=", 1)[1]
+        elif a in ("--output_dir", "--output-dir", "-o", "--output"):
+            i += 1
+            if i < len(argv):
+                cli.output_dir = argv[i]
+        elif (a.startswith("--output_dir=") or a.startswith("--output-dir=")
+              or a.startswith("--output=")):
+            cli.output_dir = a.split("=", 1)[1]
+        elif a in ("-f", "--output_format", "--output-format"):
+            i += 1
+            while i < len(argv) and not argv[i].startswith("-"):
+                token = argv[i].lower()
+                pieces = [x.strip() for x in token.split(",") if x.strip()]
+                if not pieces or any(x not in KNOWN_FORMATS and x not in ("json", "ass", "lrc", "tsv")
+                                     for x in pieces):
+                    break
+                cli.formats.extend(pieces)
+                i += 1
+            i -= 1
+        elif a.startswith("-f=") or a.startswith("--output_format=") or a.startswith("--output-format="):
+            value = a.split("=", 1)[1]
+            cli.formats.extend(x.strip().lower() for x in value.split(",") if x.strip())
+        elif a == "--":
+            cli.inputs.extend(argv[i + 1:])
+            break
+        elif a in VALUE_OPTIONS:
+            i += 1  # 値を読み捨てる
+        elif a.startswith("--") and "=" in a:
+            pass  # 未知の --opt=value
+        elif a.startswith("-"):
+            pass  # 未知のフラグ
+        else:
+            cli.inputs.append(a)
+        i += 1
+
+    # 重複を除きつつ順序を保つ
+    seen = set()
+    cli.formats = [f for f in cli.formats if not (f in seen or seen.add(f))]
+
+    # 未知オプションの値を入力ファイルと誤認しないようにする。
+    # 先頭の位置引数は常に入力として残し、2個目以降は実在ファイルか
+    # 音声/動画拡張子を持つものだけを追加入力として扱う。
+    if cli.inputs:
+        kept = [cli.inputs[0]]
+        for value in cli.inputs[1:]:
+            ext = os.path.splitext(value)[1].lower()
+            if os.path.isfile(value) or ext in AUDIO_VIDEO_EXTS:
+                kept.append(value)
+        cli.inputs = kept
+    return cli
+
+
+def _cp_get(cp: configparser.ConfigParser, section: str, key: str,
+            default: Optional[str] = None) -> Optional[str]:
+    if cp.has_option(section, key):
+        return cp.get(section, key).strip()
+    return default
+
+
+def _cp_float(cp: configparser.ConfigParser, section: str, key: str,
+              default: float) -> float:
+    value = _cp_get(cp, section, key)
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise BridgeError("%s.%s が数値ではありません: %r" % (section, key, value))
+
+
+def _cp_int(cp: configparser.ConfigParser, section: str, key: str,
+            default: int) -> int:
+    value = _cp_get(cp, section, key)
+    if value is None or value == "":
+        return default
+    try:
+        return int(float(value))
+    except ValueError:
+        raise BridgeError("%s.%s が整数ではありません: %r" % (section, key, value))
+
+
+def load_config(cli: CliOptions) -> Config:
+    cfg = Config()
+    path = clean_path(cli.config) or clean_path(os.environ.get("HAAS_BRIDGE_CONFIG"))
+    if not path:
+        path = default_config_path()
+
+    if path and os.path.isfile(path):
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(path, encoding="utf-8-sig")
+        except Exception as e:
+            raise BridgeError("設定ファイルを読めません: %s (%s)" % (path, e))
+        cfg.config_path = os.path.abspath(path)
+
+        cfg.speech = clean_path(_cp_get(cp, "haas", "speech"))
+        cfg.ffmpeg = clean_path(_cp_get(cp, "haas", "ffmpeg"))
+        cfg.model = _cp_get(cp, "haas", "model", cfg.model) or cfg.model
+        cfg.vad_model = _cp_get(cp, "haas", "vad", cfg.vad_model) or cfg.vad_model
+        cfg.max_speech_duration = _cp_float(cp, "haas", "max_speech_duration", cfg.max_speech_duration)
+        cfg.vad_threshold = _cp_float(cp, "haas", "vad_threshold", cfg.vad_threshold)
+        cfg.device = _cp_get(cp, "haas", "device", cfg.device) or ""
+        cfg.threads = _cp_int(cp, "haas", "threads", cfg.threads)
+        cfg.merge = parse_bool(_cp_get(cp, "haas", "merge"), cfg.merge)
+        cfg.merge_gap = _cp_float(cp, "haas", "merge_gap", cfg.merge_gap)
+        cfg.merge_max_chars = _cp_int(cp, "haas", "merge_max_chars", cfg.merge_max_chars)
+
+        cfg.normalize = normalize_level_name(
+            _cp_get(cp, "normalize", "level", cfg.normalize) or cfg.normalize)
+        cfg.normalize_engine = (_cp_get(cp, "normalize", "engine", cfg.normalize_engine) or "auto").lower()
+        cfg.normalize_vad_threshold = _cp_float(
+            cp, "normalize", "vad_threshold", cfg.normalize_vad_threshold)
+        cfg.normalize_min_speech_ms = _cp_int(
+            cp, "normalize", "min_speech_duration_ms", cfg.normalize_min_speech_ms)
+        cfg.normalize_min_silence_ms = _cp_int(
+            cp, "normalize", "min_silence_duration_ms", cfg.normalize_min_silence_ms)
+        cfg.normalize_pad_ms = _cp_int(
+            cp, "normalize", "speech_pad_ms", cfg.normalize_pad_ms)
+        cfg.highpass_hz = _cp_int(cp, "normalize", "highpass_hz", cfg.highpass_hz)
+        cfg.global_fallback = parse_bool(
+            _cp_get(cp, "normalize", "global_fallback"), cfg.global_fallback)
+        cfg.energy_floor_db = _cp_float(
+            cp, "normalize", "energy_floor_db", cfg.energy_floor_db)
+
+        value = _cp_get(cp, "output", "formats")
+        if value:
+            cfg.formats = [x.strip().lower() for x in value.replace(",", " ").split()
+                           if x.strip()]
+
+    # 環境変数 (設定ファイルより優先)
+    env = os.environ
+    cfg.speech = clean_path(env.get("HAAS_BRIDGE_SPEECH")) or cfg.speech
+    cfg.ffmpeg = clean_path(env.get("HAAS_BRIDGE_FFMPEG")) or cfg.ffmpeg
+    cfg.model = env.get("HAAS_BRIDGE_MODEL") or cfg.model
+    cfg.vad_model = env.get("HAAS_BRIDGE_VAD") or cfg.vad_model
+    if env.get("HAAS_BRIDGE_MAX_SEG"):
+        try:
+            cfg.max_speech_duration = float(env["HAAS_BRIDGE_MAX_SEG"])
+        except ValueError:
+            warn("HAAS_BRIDGE_MAX_SEG が数値ではありません: %r" % env["HAAS_BRIDGE_MAX_SEG"])
+    if env.get("HAAS_BRIDGE_VAD_THRESHOLD"):
+        try:
+            cfg.vad_threshold = float(env["HAAS_BRIDGE_VAD_THRESHOLD"])
+        except ValueError:
+            warn("HAAS_BRIDGE_VAD_THRESHOLD が数値ではありません")
+    if env.get("HAAS_BRIDGE_NORMALIZE"):
+        cfg.normalize = normalize_level_name(env["HAAS_BRIDGE_NORMALIZE"])
+    if env.get("HAAS_BRIDGE_NORMALIZE_ENGINE"):
+        cfg.normalize_engine = env["HAAS_BRIDGE_NORMALIZE_ENGINE"].strip().lower()
+    if env.get("HAAS_BRIDGE_NORMALIZE_VAD_THRESHOLD"):
+        try:
+            cfg.normalize_vad_threshold = float(env["HAAS_BRIDGE_NORMALIZE_VAD_THRESHOLD"])
+        except ValueError:
+            warn("HAAS_BRIDGE_NORMALIZE_VAD_THRESHOLD が数値ではありません")
+    if env.get("HAAS_BRIDGE_HIGHPASS"):
+        try:
+            cfg.highpass_hz = int(float(env["HAAS_BRIDGE_HIGHPASS"]))
+        except ValueError:
+            warn("HAAS_BRIDGE_HIGHPASS が整数ではありません")
+    if env.get("HAAS_BRIDGE_DEVICE"):
+        cfg.device = env["HAAS_BRIDGE_DEVICE"].strip()
+    if env.get("HAAS_BRIDGE_THREADS"):
+        try:
+            cfg.threads = int(float(env["HAAS_BRIDGE_THREADS"]))
+        except ValueError:
+            warn("HAAS_BRIDGE_THREADS が整数ではありません")
+    if env.get("HAAS_BRIDGE_NO_MERGE") == "1":
+        cfg.merge = False
+    if env.get("HAAS_BRIDGE_KEEP_TEMP") == "1":
+        cfg.keep_temp = True
+    if env.get("HAAS_BRIDGE_FORMATS"):
+        cfg.formats = [x.strip().lower() for x in env["HAAS_BRIDGE_FORMATS"].replace(",", " ").split()
+                       if x.strip()]
+
+    # コマンドライン (最優先)
+    if cli.normalize is not None:
+        cfg.normalize = normalize_level_name(cli.normalize)
+    if cli.formats:
+        cfg.formats = cli.formats
+    if not cfg.formats:
+        cfg.formats = ["srt"]
+
+    # 検証
+    if cfg.normalize not in ("off",) and cfg.normalize not in LEVELS:
+        raise BridgeError("正規化レベルが不正です: %r" % cfg.normalize)
+    if cfg.normalize_engine not in ("auto", "vad", "energy", "none"):
+        raise BridgeError("normalize.engine は auto / vad / energy / none のいずれかです")
+    if cfg.max_speech_duration <= 0:
+        raise BridgeError("max_speech_duration は正の値にしてください")
+    if not (0.0 <= cfg.vad_threshold <= 1.0):
+        raise BridgeError("vad_threshold は 0.0-1.0 にしてください")
+    if not (0.0 <= cfg.normalize_vad_threshold <= 1.0):
+        raise BridgeError("normalize.vad_threshold は 0.0-1.0 にしてください")
+    if cfg.highpass_hz < 0:
+        cfg.highpass_hz = 0
+    if cfg.merge_max_chars < 1:
+        cfg.merge_max_chars = 1
+
+    tool_base = os.path.dirname(cfg.config_path) if cfg.config_path else base_dir()
+    cfg.speech = resolve_tool_path(cfg.speech, tool_base)
+    cfg.ffmpeg = resolve_tool_path(cfg.ffmpeg, tool_base)
+
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# 外部ツール
+# ---------------------------------------------------------------------------
+
+def find_tool(label: str, explicit: Optional[str], env_name: str,
+              names: List[str]) -> str:
+    candidates: List[str] = []
+    if explicit:
+        candidates.append(clean_path(explicit) or explicit)
+    env_value = clean_path(os.environ.get(env_name))
+    if env_value:
+        candidates.append(env_value)
+
+    here = base_dir()
+    for sub in ("", "speech", "bin", "tools", "ffmpeg", "exe_files"):
+        for name in names:
+            candidates.append(os.path.join(here, sub, name))
+            candidates.append(os.path.join(os.getcwd(), sub, name))
+
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return os.path.abspath(cand)
+
+    for name in names + ([explicit] if explicit else []):
+        if not name:
+            continue
+        found = shutil.which(name)
+        if found:
+            return found
+
+    raise BridgeError(
+        "%s が見つかりません。%s を同じフォルダに置くか、"
+        "haas-whisper.ini の該当項目 / 環境変数 %s で指定してください。"
+        % (label, " / ".join(names), env_name))
+
+
+def run_process(cmd: List[str], cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env.setdefault("SPEECH_NO_UPDATE_CHECK", "1")
+    env.setdefault("NO_COLOR", "1")
+    kwargs = dict(
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=cwd,
+    )
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    return subprocess.run(cmd, **kwargs)  # type: ignore
+
+
+def tail(text: Optional[str], limit: int = 1200) -> str:
+    if not text:
+        return ""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return "..." + text[-limit:]
+
+
+def convert_to_wav(input_path: str, wav_path: str, ffmpeg: str,
+                   highpass_hz: int) -> None:
+    cmd = [
+        ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", input_path,
+        "-map", "0:a:0", "-vn",
+        "-ac", "1", "-ar", "16000", "-sample_fmt", "s16",
+        "-c:a", "pcm_s16le",
+    ]
+    filters = []
+    if highpass_hz > 0:
+        filters.append("highpass=f=%d" % highpass_hz)
+    if filters:
+        cmd += ["-af", ",".join(filters)]
+    cmd.append(wav_path)
+
+    r = run_process(cmd)
+    if r.returncode != 0:
+        raise BridgeError("ffmpeg での音声変換に失敗しました:\n%s" % tail(r.stderr))
+
+
+# ---------------------------------------------------------------------------
+# WAV 読み書き
+# ---------------------------------------------------------------------------
+
+def read_wav(path: str) -> Tuple[wave._wave_params, int, int, bytearray]:
+    with wave.open(path, "rb") as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise BridgeError("内部 WAV が 16bit mono ではありません: %s" % path)
+        params = w.getparams()
+        sr = w.getframerate()
+        n = w.getnframes()
+        data = bytearray(w.readframes(n))
+    return params, sr, n, data
+
+
+def write_wav(path: str, params: wave._wave_params, data: bytearray) -> None:
+    with wave.open(path, "wb") as w:
+        w.setparams(params)
+        w.writeframes(bytes(data))
+
+
+# ---------------------------------------------------------------------------
+# 発話区間の検出と音量正規化
+# ---------------------------------------------------------------------------
+
+def run_vad(wav_path: str, speech: str, cfg: Config) -> List[Tuple[float, float]]:
+    """正規化用の下調べ。ASR 用 VAD より低いしきい値で発話を拾う。"""
+    base = [
+        speech, "vad", cfg.vad_model,
+        "--threshold", fmt_num(cfg.normalize_vad_threshold),
+        "--min-speech-duration-ms", str(cfg.normalize_min_speech_ms),
+        "--min-silence-duration-ms", str(cfg.normalize_min_silence_ms),
+        "--speech-pad-ms", str(cfg.normalize_pad_ms),
+        "--max-speech-duration-s", fmt_num(cfg.max_speech_duration),
+    ]
+    r = run_process(base + ["--format", "text", wav_path])
+    if r.returncode not in (0, 3):
+        # 古い speech.cpp には --format が無いことがあるので、外して再試行
+        r = run_process(base + [wav_path])
+    if r.returncode not in (0, 3):
+        raise BridgeError("speech vad に失敗しました:\n%s" % tail(r.stderr))
+    return parse_vad_stdout(r.stdout)
+
+
+def parse_vad_stdout(stdout: str) -> List[Tuple[float, float]]:
+    regions: List[Tuple[float, float]] = []
+    for raw in (stdout or "").splitlines():
+        line = raw.strip("\ufeff\r\n")
+        if not line:
+            continue
+        parts = line.rsplit("\t", 2)
+        if len(parts) < 3:
+            continue
+        try:
+            start = float(parts[-2])
+            end = float(parts[-1])
+        except ValueError:
+            continue
+        if end > start:
+            regions.append((start, end))
+    return regions
+
+
+def detect_energy_regions(data: bytearray, sr: int, total_sec: float,
+                          cfg: Config) -> List[Tuple[float, float]]:
+    """VAD が拾い切れない極小音量の発話を、フレームエネルギーでも拾う。"""
+    vals = frame_db_list(bytes(data), sr, 20.0, 10.0)
+    if not vals:
+        return []
+    noise = percentile(sorted(vals), 0.10)
+    threshold = max(noise + 6.0, cfg.energy_floor_db)
+
+    frame_sec = 0.020
+    hop_sec = 0.010
+    raw: List[Tuple[float, float]] = []
+    start_idx: Optional[int] = None
+    for idx, value in enumerate(vals):
+        if value > threshold:
+            if start_idx is None:
+                start_idx = idx
+        elif start_idx is not None:
+            raw.append((start_idx * hop_sec, (idx - 1) * hop_sec + frame_sec))
+            start_idx = None
+    if start_idx is not None:
+        raw.append((start_idx * hop_sec, (len(vals) - 1) * hop_sec + frame_sec))
+
+    merged = merge_regions(raw, max_gap=0.35)
+    pad = cfg.normalize_pad_ms / 1000.0
+    out: List[Tuple[float, float]] = []
+    for start, end in merged:
+        if end - start < 0.12:
+            continue
+        out.append((max(0.0, start - pad), min(total_sec, end + pad)))
+    return out
+
+
+def merge_regions(regions: List[Tuple[float, float]],
+                  max_gap: float = 0.05) -> List[Tuple[float, float]]:
+    if not regions:
+        return []
+    regions = sorted(regions)
+    merged: List[Tuple[float, float]] = []
+    for start, end in regions:
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1] + max_gap:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def trim_region(data: bytearray, sr: int, total_sec: float,
+                start: float, end: float, cfg: Config) -> Optional[Tuple[float, float]]:
+    """候補区間の前後にある無音・暗騒音を削る。"""
+    s = max(0, int(start * sr))
+    e = min(int(end * sr), int(total_sec * sr))
+    if e - s < int(0.05 * sr):
+        return None
+    fragment = bytes(data[s * 2:e * 2])
+    vals = frame_db_list(fragment, sr, 20.0, 10.0)
+    if not vals:
+        return None
+
+    peak = percentile(sorted(vals), 0.95)
+    noise = percentile(sorted(vals), 0.10)
+    # 区間の大半が発話で、暗騒音がほとんど無い場合は noise+3 を使わない。
+    # 使うと「発話そのもの」をノイズとみなして区間を落としてしまう。
+    if peak - noise >= 12.0:
+        threshold = max(peak - 30.0, noise + 3.0, cfg.energy_floor_db)
+    else:
+        threshold = max(peak - 30.0, cfg.energy_floor_db)
+
+    active = [i for i, v in enumerate(vals) if v > threshold]
+    if not active:
+        return None
+    a = active[0] * 0.010
+    b = active[-1] * 0.010 + 0.020
+    pad = cfg.normalize_pad_ms / 1000.0
+    a = max(0.0, a - pad)
+    b = min((e - s) / float(sr), b + pad)
+    if b - a < 0.08:
+        return None
+    return (s / float(sr) + a, s / float(sr) + b)
+
+
+def vad_enabled(cfg: Config) -> bool:
+    value = (cfg.vad_model or "").strip().lower()
+    return bool(value) and value not in ("none", "off", "なし")
+
+
+def collect_regions(wav_path: str, data: bytearray, sr: int, total_sec: float,
+                    speech: str, cfg: Config) -> List[Tuple[float, float]]:
+    candidates: List[Tuple[float, float]] = []
+
+    if cfg.normalize_engine in ("auto", "vad") and vad_enabled(cfg):
+        try:
+            candidates.extend(run_vad(wav_path, speech, cfg))
+        except BridgeError as e:
+            if cfg.normalize_engine == "vad":
+                warn(str(e))
+            else:
+                warn("VAD 下調べをスキップします: %s" % e)
+
+    if cfg.normalize_engine in ("auto", "energy"):
+        candidates.extend(detect_energy_regions(data, sr, total_sec, cfg))
+
+    # 重要: 先に候補ごとに無音を削ってから結合する。
+    # 結合後に削ると、大きな音声と小さな音声が同じ候補に入ったとき、
+    # 小さな発話まで「無音」とみなして落としてしまう。
+    trimmed: List[Tuple[float, float]] = []
+    for start, end in candidates:
+        t = trim_region(data, sr, total_sec, start, end, cfg)
+        if t:
+            trimmed.append(t)
+    return merge_regions(trimmed, max_gap=0.05)
+
+
+def normalize_wav(wav_path: str, speech: str, cfg: Config) -> None:
+    if cfg.normalize == "off":
+        return
+
+    params, sr, nframes, data = read_wav(wav_path)
+    total_sec = nframes / float(sr)
+    target_db, max_gain_db = LEVELS[cfg.normalize]
+
+    regions = collect_regions(wav_path, data, sr, total_sec, speech, cfg)
+
+    if not regions and cfg.global_fallback:
+        # 発話区間が取れないほど全体が小さい場合は、全体を一律に持ち上げる
+        fragment = bytes(data)
+        rms = active_rms_db(fragment, sr)
+        peak = pcm_peak(fragment) / 32768.0
+        if rms > -110.0 and peak > 0.0:
+            gain = min(target_db - rms, max_gain_db,
+                       20.0 * math.log10(0.89 / peak))
+            if gain >= 0.5:
+                data[:] = pcm_mul(fragment, 10.0 ** (gain / 20.0))
+                write_wav(wav_path, params, data)
+                log("normalize: global +%.1f dB (no speech regions found)" % gain)
+                return
+        log("normalize: no speech regions found; skipped")
+        return
+
+    if not regions:
+        log("normalize: no speech regions found; skipped")
+        return
+
+    boosted = 0
+    skipped = 0
+    gains: List[float] = []
+    for start, end in regions:
+        s = max(0, int(start * sr))
+        e = min(nframes, int(end * sr))
+        if e - s < int(0.05 * sr):
+            continue
+        fragment = bytes(data[s * 2:e * 2])
+        rms = active_rms_db(fragment, sr)
+        peak = pcm_peak(fragment) / 32768.0
+        if rms <= -110.0 or peak <= 0.0:
+            skipped += 1
+            continue
+        gain = min(target_db - rms, max_gain_db,
+                   20.0 * math.log10(0.89 / peak))
+        if gain < 0.5:
+            skipped += 1
+            continue
+        factor = 10.0 ** (gain / 20.0)
+        data[s * 2:e * 2] = pcm_fade(pcm_mul(fragment, factor), sr)
+        boosted += 1
+        gains.append(gain)
+
+    write_wav(wav_path, params, data)
+    if gains:
+        log("normalize: %s, %d regions boosted (%+.1f to %+.1f dB), %d skipped"
+            % (cfg.normalize, boosted, min(gains), max(gains), skipped))
+    else:
+        log("normalize: %s, no region needed a boost" % cfg.normalize)
+
+
+# ---------------------------------------------------------------------------
+# 文字起こし
+# ---------------------------------------------------------------------------
+
+def run_asr(wav_path: str, speech: str, cfg: Config) -> Tuple[str, float]:
+    cmd = [speech, "asr", cfg.model]
+    if vad_enabled(cfg):
+        cmd += [
+            "--vad", cfg.vad_model,
+            "--threshold", fmt_num(cfg.vad_threshold),
+            "--max-speech-duration-s", fmt_num(cfg.max_speech_duration),
+        ]
+    if cfg.device:
+        cmd += ["--device", cfg.device]
+    if cfg.threads > 0:
+        cmd += ["--threads", str(cfg.threads)]
+    cmd += ["--timestamps", wav_path]
+
+    r = run_process(cmd)
+    if r.returncode == 3:
+        warn("speech がモデル上限に達しました (exit 3)。出力できた範囲を使います")
+    elif r.returncode != 0:
+        raise BridgeError("speech asr に失敗しました:\n%s" % tail(r.stderr))
+
+    # speech.cpp は「Loaded ... on Vulkan0 / CPU」を stderr に出す。
+    # 成功時にも実行デバイスが分かるよう、その行だけログへ流す。
+    for line in (r.stderr or "").splitlines():
+        if "Loaded " in line:
+            log(line.strip())
+            break
+
+    try:
+        with wave.open(wav_path, "rb") as w:
+            duration = w.getnframes() / float(w.getframerate())
+    except Exception:
+        duration = 0.0
+    return r.stdout, duration
+
+
+def parse_asr_stdout(stdout: str, duration: float) -> List[Tuple[float, float, str]]:
+    cues: List[Tuple[float, float, str]] = []
+    for raw in (stdout or "").splitlines():
+        line = raw.strip("\ufeff\r\n")
+        if not line:
+            continue
+        parts = line.split("\t", 3)
+        if len(parts) < 4:
+            continue
+        text = parts[3].strip()
+        if not text:
+            continue
+        try:
+            start = float(parts[1])
+            end = float(parts[2])
+        except ValueError:
+            # 時刻が付かないモデル/出力向けの保険
+            cues.append((0.0, duration if duration > 0 else 0.1, text))
+            continue
+        if end <= start:
+            end = start + 0.1
+        cues.append((max(0.0, start), end, text))
+    return cues
+
+
+def merge_cues(cues: List[Tuple[float, float, str]], cfg: Config
+               ) -> List[Tuple[float, float, str]]:
+    if not cfg.merge:
+        return sorted(cues)
+    out: List[Tuple[float, float, str]] = []
+    for start, end, text in sorted(cues):
+        start = max(0.0, start)
+        end = max(end, start + 0.1)
+        if out:
+            ps, pe, ptext = out[-1]
+            combined_len = len(ptext) + len(text)
+            if start < pe:
+                if combined_len <= cfg.merge_max_chars:
+                    out[-1] = (ps, max(pe, end), ptext + text)
+                    continue
+                start = pe
+            if (start - pe <= cfg.merge_gap
+                    and combined_len <= cfg.merge_max_chars
+                    and end - ps <= 7.5):
+                out[-1] = (ps, end, ptext + text)
+                continue
+        out.append((start, end, text))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 字幕出力
+# ---------------------------------------------------------------------------
+
+def fmt_ts(sec: float, sep: str) -> str:
+    ms = int(round(max(0.0, sec) * 1000.0))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return "%02d:%02d:%02d%s%03d" % (h, m, s, sep, ms)
+
+
+def _safe_text(text: str) -> str:
+    return text.replace("\r", " ").replace("\n", " ").strip()
+
+
+def write_srt(cues: List[Tuple[float, float, str]], path: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        if not cues:
+            return
+        for idx, (start, end, text) in enumerate(cues, 1):
+            f.write("%d\n%s --> %s\n%s\n\n"
+                    % (idx, fmt_ts(start, ","), fmt_ts(end, ","), _safe_text(text)))
+
+
+def write_vtt(cues: List[Tuple[float, float, str]], path: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        if not cues:
+            return
+        f.write("WEBVTT\n\n")
+        for start, end, text in cues:
+            f.write("%s --> %s\n%s\n\n"
+                    % (fmt_ts(start, "."), fmt_ts(end, "."), _safe_text(text)))
+
+
+def write_txt(cues: List[Tuple[float, float, str]], path: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        for _, _, text in cues:
+            f.write(_safe_text(text) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# 1ファイル処理
+# ---------------------------------------------------------------------------
+
+def process_file(input_path: str, output_dir: Optional[str], formats: List[str],
+                 speech: str, ffmpeg: str, cfg: Config) -> int:
+    if not os.path.isfile(input_path):
+        raise BridgeError("入力ファイルがありません: %s" % input_path)
+
+    outdir = output_dir or os.path.dirname(os.path.abspath(input_path))
+    os.makedirs(outdir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(input_path))[0]
+
+    # 前回の残骸を消しておく (失敗時に古い字幕が使われるのを防ぐ)
+    for fmt in ("srt", "vtt", "txt"):
+        stale = os.path.join(outdir, stem + "." + fmt)
+        try:
+            if os.path.isfile(stale):
+                os.remove(stale)
+        except OSError:
+            pass
+
+    temp_dir = None
+    cleanup = True
+    if cfg.keep_temp:
+        temp_dir = tempfile.mkdtemp(prefix="haasbridge_")
+        cleanup = False
+    else:
+        temp_dir = tempfile.mkdtemp(prefix="haasbridge_")
+
+    try:
+        wav_path = os.path.join(temp_dir, "audio.wav")
+        log("input: %s" % input_path)
+        log("convert: 16kHz mono WAV")
+        convert_to_wav(input_path, wav_path,
+                       ffmpeg, cfg.highpass_hz if cfg.normalize != "off" else 0)
+
+        if cfg.normalize != "off":
+            log("normalize: %s" % cfg.normalize)
+            normalize_wav(wav_path, speech, cfg)
+
+        log("asr: model=%s vad=%s device=%s"
+            % (cfg.model, cfg.vad_model or "none", cfg.device or "auto"))
+        stdout, duration = run_asr(wav_path, speech, cfg)
+        cues = merge_cues(parse_asr_stdout(stdout, duration), cfg)
+
+        if not cues:
+            warn("no speech recognized in %s" % input_path)
+        for fmt in formats:
+            path = os.path.join(outdir, stem + "." + fmt)
+            if fmt == "srt":
+                write_srt(cues, path)
+            elif fmt == "vtt":
+                write_vtt(cues, path)
+            elif fmt == "txt":
+                write_txt(cues, path)
+            else:
+                warn("未対応の出力形式をスキップします: %s" % fmt)
+                continue
+            log("subtitles written to '%s'" % path)
+        return len(cues)
+    finally:
+        if cfg.keep_temp and temp_dir:
+            log("temp kept: %s" % temp_dir)
+        elif cleanup and temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# ヘルプ
+# ---------------------------------------------------------------------------
+
+def print_help() -> None:
+    print("""%(name)s %(ver)s
+
+使い方:
+  haas-whisper.exe INPUT [--output_dir DIR] [-f srt [vtt]] [options]
+  haas-whisper.exe --version | --help
+
+Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してください。
+(.bat は CreateProcess で直接起動できないため使えません)
+
+主なオプション:
+  --output_dir DIR       字幕の出力先 (既定: 入力ファイルと同じフォルダ)
+  -f srt [vtt]           出力形式 (srt / vtt / txt)
+  --normalize LEVEL      音量正規化: off / weak / medium / strong / max
+  --config FILE          設定ファイル (既定: haas-whisper.ini)
+  --version              バージョン表示
+  --help                 このヘルプ
+
+音量正規化の目安:
+  off     正規化しない (従来と同じ)
+  weak    目標 -26 dBFS / 最大 +12 dB
+  medium  目標 -22 dBFS / 最大 +18 dB  (まずはこれ)
+  strong  目標 -18 dBFS / 最大 +24 dB
+  max     目標 -14 dBFS / 最大 +36 dB  (極端に小さい発話向け)
+
+主な環境変数:
+  HAAS_BRIDGE_NORMALIZE, HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG,
+  HAAS_BRIDGE_MODEL, HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG,
+  HAAS_BRIDGE_VAD_THRESHOLD, HAAS_BRIDGE_CONFIG
+""" % {"name": APP_NAME, "ver": APP_VERSION})
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def main(argv: List[str]) -> int:
+    setup_stdio()
+    try:
+        cli = parse_args(argv)
+        if cli.show_version:
+            print("%s %s" % (APP_NAME, APP_VERSION))
+            return 0
+        if cli.show_help:
+            print_help()
+            return 0
+
+        cfg = load_config(cli)
+        if not cli.inputs:
+            eprint("error: 入力ファイルが指定されていません")
+            eprint("使い方は --help を参照してください")
+            return 2
+
+        speech = find_tool("speech.exe (speech.cpp)", cfg.speech,
+                           "HAAS_BRIDGE_SPEECH", ["speech.exe", "speech"])
+        ffmpeg = find_tool("ffmpeg.exe", cfg.ffmpeg,
+                           "HAAS_BRIDGE_FFMPEG", ["ffmpeg.exe", "ffmpeg"])
+
+        log("%s %s" % (APP_NAME, APP_VERSION))
+        log("model=%s vad=%s normalize=%s"
+            % (cfg.model, cfg.vad_model or "none", cfg.normalize))
+        if cfg.config_path:
+            log("config: %s" % cfg.config_path)
+
+        for input_path in cli.inputs:
+            process_file(input_path, cli.output_dir, cfg.formats,
+                         speech, ffmpeg, cfg)
+        return 0
+
+    except BridgeError as e:
+        eprint("error: %s" % e)
+        return 1
+    except KeyboardInterrupt:
+        eprint("interrupted")
+        return 130
+    except Exception as e:
+        eprint("error: %s" % e)
+        if os.environ.get("HAAS_BRIDGE_DEBUG") == "1":
+            traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

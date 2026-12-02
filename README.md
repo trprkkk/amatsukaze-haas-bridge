@@ -1,0 +1,458 @@
+# amatsukaze-haas-bridge
+
+[![tests](https://github.com/trprkkk/amatsukaze-haas-bridge/actions/workflows/tests.yml/badge.svg)](https://github.com/trprkkk/amatsukaze-haas-bridge/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+Amatsukaze（rigaya 改造版）を**改造せずに**、Whisper の代わりに
+[speech.cpp](https://github.com/nyosegawa/speech.cpp) の
+**Haas-ja-v1.0** で日本語字幕を生成するためのブリッジです。
+実行ファイル名は `haas-whisper.exe`、内部名は haas-whisper-bridge です。
+
+> **English**: A drop-in `faster-whisper-xxl` compatible bridge that lets
+> Amatsukaze generate Japanese subtitles with speech.cpp's Haas-ja-v1.0.
+> It also provides optional per-utterance volume normalization for very
+> quiet speech that Haas would otherwise drop.
+
+faster-whisper-xxl と同じコマンドラインを受け取り、内部で Haas を呼び出して
+SRT / VTT を書き出します。さらに、Haas が苦手とする
+**「音量の極端に小さい発話が丸ごと抜ける」** 問題への対策として、
+**段階を選べる音量正規化**を実装しています。
+
+- リポジトリ: <https://github.com/trprkkk/amatsukaze-haas-bridge>
+- ライセンス: MIT
+
+---
+
+## 1. できること
+
+- Amatsukaze の「Whisper で字幕生成」から Haas-ja-v1.0 を使用
+- Amatsukaze 側の改造・再ビルドは不要
+- faster-whisper-xxl 互換の引数
+  (`入力 --output_dir DIR -f srt vtt --model ...`) を解釈
+- Haas の出力（セグメント＋時刻）を SRT / VTT に変換
+- **音量正規化 off / weak / medium / strong / max**
+  - 発話区間ごとに RMS を持ち上げる方式
+  - 大きい音声はそのまま、小さい発話だけを増幅
+  - 区間外の無音・暗騒音は増幅しない
+  - ピーク制限つきでクリップしない
+- 設定ファイル / 環境変数 / Amatsukaze の whisper-option から変更可能
+
+### 実際に確認した効果
+
+普通の音量の音声、-40 dB 程度の小さい音声、-60 dB 程度の極小音声を
+並べたテスト音声で確認しました。
+
+| 設定 | 認識できた発話 |
+|---|---|
+| 正規化 off | 6 区間（-60 dB の 2 発話が丸ごと欠落） |
+| 正規化 medium | 8 区間（極小音声も認識） |
+
+「小さい発話だけが消える」現象は、正規化を入れることで改善できます。
+
+### 動作確認環境
+
+- Windows 10 / 11 (x64)
+- AmatsukazeCLI 1.1.1.9
+- speech.cpp 0.11.3（Windows x64 Vulkan 版）
+- Haas-ja-v1.0 Q4_K
+
+---
+
+## 2. 仕組み
+
+```
+Amatsukaze
+  └─ haas-whisper.exe                  ← 「Whisper のパス」に指定
+       └─ haas_whisper_bridge.py
+            ├─ ffmpeg: 入力.aac → 16kHz mono WAV
+            ├─ (任意) 音量正規化
+            │    ├─ speech vad silero-vad (低しきい値) で発話候補
+            │    ├─ フレームエネルギーでも極小発話を補完
+            │    ├─ 候補ごとに無音を削る
+            │    └─ 区間 RMS を目標値まで増幅（ピーク制限つき）
+            ├─ speech asr haas-ja-v1.0 --vad silero-vad --timestamps
+            │    → TSV (開始秒 / 終了秒 / テキスト)
+            └─ 近接キューをマージして SRT / VTT を --output_dir へ出力
+```
+
+Amatsukaze から渡される `--model large-v3-turbo` などは読み捨てます。
+出力ファイル名は入力音声のベース名に合わせるため、Amatsukaze が期待する
+`whisper/a<...>.srt` にそのまま一致します。
+
+### なぜ .bat ではなく .exe なのか
+
+Amatsukaze は Whisper のパスを `CreateProcess` で直接起動します。
+Windows の `CreateProcess` は `.bat` / `.cmd` を直接実行できないため、
+**Whisper のパスに .bat を指定しても動きません。**
+
+そこで、同じフォルダの Python スクリプトを起動する小さな
+`haas-whisper.exe` を同梱しています。Amatsukaze には必ずこちらを指定してください。
+`haas-whisper.bat` は手動テスト用です。
+
+---
+
+## 3. セットアップ（Windows）
+
+### 3-1. 必要なもの
+
+- Windows 10 / 11 (x64)
+- Python 3.8 以上（3.9.4 で動作確認）
+  - `py` ランチャまたは `python` が PATH にあること
+- [speech.cpp](https://github.com/nyosegawa/speech.cpp/releases/latest)
+  - Windows x64 Vulkan 版 (`speech-<版>-windows-x64-vulkan.zip`)
+- ffmpeg.exe
+- Haas-ja-v1.0 モデル（約 0.35–0.66 GB）
+- silero-vad モデル（約 1.2 MB）
+
+### 3-2. ファイルを配置
+
+リポジトリを clone するか、ZIP を展開します。
+
+```bat
+git clone https://github.com/trprkkk/amatsukaze-haas-bridge
+```
+
+このフォルダ（`haas-whisper.exe` と同じ場所）に次を置きます。
+
+```
+amatsukaze-haas-bridge\
+  haas-whisper.exe              ← 同梱済み（ビルドも可能）
+  haas_whisper_bridge.py
+  haas-whisper.ini
+  haas-whisper.bat              ← 手動テスト用
+  speech.exe                    ← speech.cpp の Windows 版
+  speech.dll
+  ffmpeg.exe                    ← 別の場所でも可（設定で指定）
+  launcher\haas-whisper-launcher.cs
+  build-launcher.bat
+  tests\test_bridge.py
+```
+
+`speech.exe` / `ffmpeg.exe` は同じフォルダになくても、
+`haas-whisper.ini` の `speech` / `ffmpeg`、または環境変数
+`HAAS_BRIDGE_SPEECH` / `HAAS_BRIDGE_FFMPEG` で指定できます。
+PATH 上にあれば自動で見つけます。
+
+### 3-3. モデルを取得
+
+初回だけ実行します。
+
+```bat
+speech.exe pull haas-ja-v1.0
+speech.exe pull silero-vad
+```
+
+容量を抑えたい場合:
+
+```bat
+speech.exe pull haas-ja-v1.0:q4_k
+```
+
+その場合は `haas-whisper.ini` の `model` を
+`haas-ja-v1.0:q4_k` に変更してください。
+
+### 3-4. 単体で動作確認
+
+```bat
+haas-whisper.exe "input.wav" --output_dir "out" -f srt --normalize medium
+```
+
+`out\input.srt` ができれば成功です。
+`input.aac` / `.mp4` / `.ts` なども ffmpeg が読める形式なら直接渡せます。
+
+### 3-5. Amatsukaze の設定
+
+1. **基本設定タブ → Whisper のパス**
+   - `...\haas-whisper.exe` を指定
+   - `.bat` は指定しないでください
+2. **プロファイル → 字幕モード**
+   - 「Whisper で生成」（または「ts に字幕がない場合 Whisper で生成」）
+3. **Whisper モデル**
+   - 「未指定」推奨
+   - 何を選んでもブリッジ側では無視されます
+4. **whisper-option（任意）**
+   - 例: `--normalize medium`
+   - プロファイルごとに正規化の強さを変えたいときに便利です
+
+> 注意: 実行ファイル名に `whisper-cli` を含めると、Amatsukaze は
+> whisper.cpp 用の引数で起動します。`haas-whisper.exe` のままにしてください。
+
+---
+
+## 4. 音量正規化
+
+### 4-1. なぜ必要か
+
+Haas（および前段の Silero VAD）は、極端に音量が小さい発話を
+「無音」または「認識対象外」と判断して、丸ごと落とすことがあります。
+ファイル全体を一律に大きくするだけでは、大きい発話と小さい発話が
+混在する番組では解決しません。
+
+このブリッジでは、**発話区間ごと**に音量を測り、
+小さい区間だけを目標レベルまで持ち上げます。
+
+### 4-2. 強さの段階
+
+`haas-whisper.ini` の `[normalize] level`、環境変数
+`HAAS_BRIDGE_NORMALIZE`、または `--normalize` で指定します。
+
+| level | 目標 RMS | 最大持ち上げ | 用途 |
+|---|---|---|---|
+| `off` | - | - | 従来と同じ。まずはこれで比較 |
+| `weak` | -26 dBFS | +12 dB | 少し小さい発話がある |
+| `medium` | -22 dBFS | +18 dB | **まずはこれ。多くの場合は十分** |
+| `strong` | -18 dBFS | +24 dB | 小さい発話がまだ抜ける |
+| `max` | -14 dBFS | +36 dB | 極端に小さい発話。ノイズも目立つ |
+
+- 目標 RMS より**大きい**区間は減衰しません。
+- ピークが -1 dBFS を超えないようにゲインを制限します。
+- `max` は +36 dB まで増幅するため、暗騒音・息遣いも目立ちます。
+  まず `medium` → `strong` の順で試してください。
+
+同梱の `haas-whisper.ini` は **`level = medium`** で出荷しています。
+従来と同じ（正規化なし）動作にしたい場合は `level = off` にしてください。
+
+### 4-3. 設定方法（優先順位が高い順）
+
+1. **Amatsukaze の whisper-option**
+   ```
+   --normalize medium
+   ```
+2. **環境変数**
+   ```
+   set HAAS_BRIDGE_NORMALIZE=medium
+   ```
+3. **haas-whisper.ini**
+   ```ini
+   [normalize]
+   level = medium
+   ```
+4. コマンドライン
+   ```
+   haas-whisper.exe input.wav --normalize medium ...
+   ```
+
+### 4-4. 発話区間の検出方法
+
+`[normalize] engine` で選べます。
+
+| engine | 内容 |
+|---|---|
+| `auto` | VAD（低しきい値）＋フレームエネルギー（推奨） |
+| `vad` | VAD のみ |
+| `energy` | フレームエネルギーのみ |
+| `none` | 区間検出せず、全体を一律に持ち上げる |
+
+`auto` では、Silero VAD が拾い切れない極小発話を
+フレームエネルギーで補完します。候補区間は個別に無音を削ってから
+結合するため、大きい発話と小さい発話が同じ区間に入っても、
+小さい方を落とさずに正規化できます。
+
+### 4-5. それでも小さい発話が抜ける場合
+
+次の順に試してください。
+
+1. `level` を `strong` / `max` に上げる
+2. `[haas] vad_threshold` を `0.5` → `0.35` → `0.25` に下げる
+   （ASR 側の VAD が小さい音を拾いやすくなる）
+3. `[normalize] vad_threshold` を `0.15` → `0.10` に下げる
+4. `[normalize] energy_floor_db` を `-95` → `-100` に下げる
+5. `[normalize] engine = auto` のまま、`min_speech_duration_ms` を
+   `100` → `60` に下げる
+
+下げすぎると暗騒音や音楽を発話と誤認し、Haas が余計な文字を出すことがあります。
+`vad_threshold` は 0.2 以下にしすぎない方が安全です。
+
+---
+
+## 5. 設定ファイル
+
+`haas-whisper.ini`（UTF-8）を同じフォルダに置きます。
+環境変数とコマンドラインはこのファイルより優先されます。
+
+### `[haas]`
+
+| キー | 既定 | 説明 |
+|---|---|---|
+| `speech` | 空 | `speech.exe` のパス。空なら同じフォルダ→PATH |
+| `ffmpeg` | 空 | `ffmpeg.exe` のパス。空なら同じフォルダ→PATH |
+| `model` | `haas-ja-v1.0` | モデル名または `.gguf` パス |
+| `vad` | `silero-vad` | 発話区間検出モデル。`none` で無効 |
+| `vad_threshold` | `0.5` | ASR 側 VAD のしきい値（0.0–1.0） |
+| `max_speech_duration` | `10` | VAD の最大発話長[秒] |
+| `device` | 空 | `Vulkan0` / `cpu` / `gpu` など。空は自動 |
+| `threads` | `0` | CPU スレッド数。0 は自動 |
+| `merge` | `true` | 近接キューを結合する |
+| `merge_gap` | `0.30` | 結合する最大間隔[秒] |
+| `merge_max_chars` | `40` | 結合後の最大文字数 |
+
+### `[normalize]`
+
+| キー | 既定 | 説明 |
+|---|---|---|
+| `level` | `off` | `off` / `weak` / `medium` / `strong` / `max` |
+| `engine` | `auto` | `auto` / `vad` / `energy` / `none` |
+| `vad_threshold` | `0.15` | 正規化用 VAD のしきい値 |
+| `min_speech_duration_ms` | `100` | 正規化用 VAD の最小発話長 |
+| `min_silence_duration_ms` | `250` | 正規化用 VAD の最小無音長 |
+| `speech_pad_ms` | `150` | 区間の前後パディング |
+| `highpass_hz` | `60` | 変換時のハイパス。0 で無効 |
+| `global_fallback` | `true` | 区間が取れないとき全体を増幅。無音ファイルで暗騒音を増幅したくない場合は `false` |
+| `energy_floor_db` | `-95` | エネルギー検出の絶対下限 |
+
+### `[output]`
+
+| キー | 既定 | 説明 |
+|---|---|---|
+| `formats` | `srt` | `-f` が無いときの出力形式 |
+
+---
+
+## 6. 環境変数
+
+| 変数 | 説明 |
+|---|---|
+| `HAAS_BRIDGE_NORMALIZE` | `off` / `weak` / `medium` / `strong` / `max` |
+| `HAAS_BRIDGE_NORMALIZE_ENGINE` | `auto` / `vad` / `energy` / `none` |
+| `HAAS_BRIDGE_NORMALIZE_VAD_THRESHOLD` | 正規化用 VAD しきい値 |
+| `HAAS_BRIDGE_SPEECH` | `speech.exe` のパス |
+| `HAAS_BRIDGE_FFMPEG` | `ffmpeg.exe` のパス |
+| `HAAS_BRIDGE_MODEL` | モデル名 |
+| `HAAS_BRIDGE_VAD` | VAD モデル名 |
+| `HAAS_BRIDGE_MAX_SEG` | VAD 最大発話長[秒] |
+| `HAAS_BRIDGE_VAD_THRESHOLD` | ASR 側 VAD しきい値 |
+| `HAAS_BRIDGE_DEVICE` | 実行デバイス |
+| `HAAS_BRIDGE_THREADS` | CPU スレッド数 |
+| `HAAS_BRIDGE_HIGHPASS` | ハイパス周波数[Hz] |
+| `HAAS_BRIDGE_NO_MERGE` | `1` でキュー結合を無効化 |
+| `HAAS_BRIDGE_KEEP_TEMP` | `1` で中間 WAV を残す |
+| `HAAS_BRIDGE_FORMATS` | `-f` が無いときの出力形式 |
+| `HAAS_BRIDGE_CONFIG` | 設定ファイルのパス |
+| `HAAS_BRIDGE_PYTHON` | ランチャが使う Python のパス |
+| `HAAS_BRIDGE_DEBUG` | `1` で例外のスタックトレースを表示 |
+
+---
+
+## 7. トラブルシューティング
+
+### `speech.exe が見つかりません`
+
+- `speech.exe` を `haas-whisper.exe` と同じフォルダに置く
+- または `haas-whisper.ini` の `[haas] speech` を設定
+- または `HAAS_BRIDGE_SPEECH` を設定
+
+### `ffmpeg.exe が見つかりません`
+
+- `ffmpeg.exe` を同じフォルダに置く
+- または `[haas] ffmpeg` / `HAAS_BRIDGE_FFMPEG` を設定
+
+### `Whisper終了コード: 0x1` になる
+
+Amatsukaze のログにブリッジのエラーが出ます。まず手動で同じ入力を実行してください。
+
+```bat
+haas-whisper.exe "input.aac" --output_dir "out" -f srt --normalize medium
+```
+
+`HAAS_BRIDGE_DEBUG=1` を付けるとスタックトレースが出ます。
+
+### Python が見つからない
+
+- Python 3 をインストールし、`py` または `python` を PATH に通す
+- または `HAAS_BRIDGE_PYTHON` に `python.exe` のフルパスを設定
+- それでもだめなら `build-launcher.bat` で exe を再ビルド
+
+### 字幕が出ない / 0 バイトになる
+
+- 音声に発話が含まれているか確認
+- `speech asr` を単体で実行して TSV が出るか確認
+   ```bat
+   speech.exe asr haas-ja-v1.0 --vad silero-vad --timestamps input.wav
+   ```
+- Amatsukaze は 0 バイトの SRT を削除します。発話なしの場合は正常です
+
+### 小さい発話がまだ抜ける
+
+「4-5. それでも小さい発話が抜ける場合」を参照してください。
+まず `--normalize strong` を試し、それでもだめなら `max` にします。
+
+### 逆にノイズや音楽を文字起こしする
+
+- `level` を下げる（`max` → `strong` → `medium`）
+- `vad_threshold` を上げる（`0.5` → `0.6`）
+- `energy_floor_db` を上げる（`-95` → `-85`）
+- `engine = vad` にする
+
+### GPU が使われない
+
+```bat
+speech.exe devices
+```
+
+でデバイス名を確認し、`[haas] device` に設定します。
+Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CPU になります。
+
+---
+
+## 8. 既知の制限
+
+- **日本語専用**です。Haas-ja は日本語モデルです。
+- Haas の固有名詞辞書（`--keywords`）は使いません。
+  speech.cpp の仕様上、`--keywords` と `--timestamps` は併用できません。
+- 出力は SRT / VTT / TXT です。ASS や JSON は書きません。
+- Amatsukaze の「Whisper モデル」選択は無視されます。
+  モデルは `haas-whisper.ini` の `[haas] model` で指定してください。
+- 正規化は発話区間ごとの RMS を目標にします。音量の大小だけでなく、
+  声質やマイク特性によっては聞こえ方が完全に揃わないことがあります。
+- `max` は +36 dB まで増幅するため、16bit 音源では量子化ノイズも
+  一緒に大きくなります。通常は `medium` / `strong` を推奨します。
+- AmatsukazeCLI 1.1.1.9 + speech.cpp 0.11.3 + Haas-ja-v1.0 Q4_K で、
+  実際の Amatsukaze 処理経路（Whisper 起動 → SRT/VTT 出力 → MKV mux）を
+  確認済みです。ただし、すべての Amatsukaze バージョン・プロファイルでの
+  動作を保証するものではありません。
+
+---
+
+## 9. 開発メモ
+
+### テスト
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+外部の `speech.exe` / `ffmpeg.exe` を使わない純粋ロジックのテストです。
+合成音声に対して、小さい区間だけが持ち上がり、大きい区間が変わらないことを
+確認します。
+
+### ランチャの再ビルド
+
+```bat
+build-launcher.bat
+```
+
+Windows 同梱の `csc.exe`（.NET Framework 4.x）で
+`launcher\haas-whisper-launcher.cs` から `haas-whisper.exe` を作ります。
+
+### 主なファイル
+
+| ファイル | 内容 |
+|---|---|
+| `haas_whisper_bridge.py` | ブリッジ本体 |
+| `haas-whisper.exe` | Amatsukaze から起動するランチャ |
+| `haas-whisper.ini` | 設定ファイル |
+| `haas-whisper.bat` | 手動テスト用ラッパ |
+| `launcher/haas-whisper-launcher.cs` | ランチャのソース |
+| `build-launcher.bat` | ランチャのビルド |
+| `tests/test_bridge.py` | ユニットテスト |
+
+---
+
+## 10. ライセンス・注意
+
+このブリッジ（Python スクリプト、ランチャ、設定ファイル、テスト）は
+**MIT ライセンス**で公開します。詳細は [LICENSE](LICENSE) を参照してください。
+
+speech.cpp、Haas-ja-v1.0、Silero VAD、ffmpeg、Amatsukaze は
+それぞれの配布元のライセンスに従ってください。
+本リポジトリには、これらのバイナリやモデルファイルは含まれません。
