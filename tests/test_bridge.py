@@ -56,11 +56,19 @@ class TestArguments(unittest.TestCase):
             "--model", "large-v3", "--language", "ja",
             "--normalize", "strong",
             "--vad_filter", "true",
+            "--threads", "4",
+            "--priority", "idle",
+            "--affinity", "0-1",
+            "--ffmpeg-priority", "below_normal",
         ])
         self.assertEqual(cli.inputs, ["input.aac"])
         self.assertEqual(cli.output_dir, "out dir")
         self.assertEqual(cli.formats, ["srt", "vtt"])
         self.assertEqual(cli.normalize, "strong")
+        self.assertEqual(cli.threads, 4)
+        self.assertEqual(cli.priority, "idle")
+        self.assertEqual(cli.affinity, "0-1")
+        self.assertEqual(cli.ffmpeg_priority, "below_normal")
 
     def test_normalize_equals(self):
         cli = bridge.parse_args(["in.wav", "--normalize=max"])
@@ -136,6 +144,76 @@ formats = srt vtt
             with mock.patch.dict(os.environ, self._clean_env(), clear=True):
                 with self.assertRaises(bridge.BridgeError):
                     bridge.load_config(bridge.CliOptions(config=path))
+
+    def test_process_section(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "haas-whisper.ini")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("""[haas]
+threads = 2
+[process]
+priority = idle
+affinity = 0
+ffmpeg_priority = below_normal
+""")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(bridge.CliOptions(config=path))
+            self.assertEqual(cfg.threads, 2)
+            self.assertEqual(cfg.process_priority, "idle")
+            self.assertEqual(cfg.process_affinity, 1)
+            self.assertEqual(cfg.ffmpeg_priority, "below_normal")
+            self.assertEqual(bridge.format_affinity(cfg.process_affinity), "0")
+
+            # [process] が無い設定では従来どおり引き継ぐ
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\nthreads = 0\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(bridge.CliOptions(config=path))
+            self.assertEqual(cfg.process_priority, "inherit")
+            self.assertEqual(cfg.process_affinity, 0)
+            self.assertEqual(cfg.ffmpeg_priority, "inherit")
+
+            # コマンドラインが ini より優先
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(bridge.CliOptions(
+                    config=path, threads=1, priority="below_normal",
+                    affinity="0", ffmpeg_priority="idle"))
+            self.assertEqual(cfg.threads, 1)
+            self.assertEqual(cfg.process_priority, "below_normal")
+            self.assertEqual(cfg.process_affinity, 1)
+            self.assertEqual(cfg.ffmpeg_priority, "idle")
+
+
+class TestProcessControl(unittest.TestCase):
+    def test_priority_aliases(self):
+        self.assertEqual(bridge.normalize_priority("idle"), "idle")
+        self.assertEqual(bridge.normalize_priority("below-normal"), "below_normal")
+        self.assertEqual(bridge.normalize_priority("低"), "below_normal")
+        self.assertEqual(bridge.normalize_priority(""), "inherit")
+        self.assertEqual(bridge.normalize_priority("auto"), "inherit")
+        with self.assertRaises(bridge.BridgeError):
+            bridge.normalize_priority("highest")
+
+    def test_affinity(self):
+        self.assertEqual(bridge.parse_affinity(""), 0)
+        self.assertEqual(bridge.parse_affinity("auto"), 0)
+        self.assertEqual(bridge.parse_affinity("0"), 1)
+        self.assertEqual(bridge.parse_affinity("0-1"), 0b11)
+        self.assertEqual(bridge.parse_affinity("0,1"), 0b11)
+        self.assertEqual(bridge.parse_affinity("0x03"), 0b11)
+        self.assertEqual(bridge.format_affinity(0b10101), "0,2,4")
+        self.assertEqual(bridge.format_affinity(0), "auto")
+        with self.assertRaises(bridge.BridgeError):
+            bridge.parse_affinity("0-")
+        with self.assertRaises(bridge.BridgeError):
+            bridge.parse_affinity("-1")
+        with self.assertRaises(bridge.BridgeError):
+            bridge.parse_affinity("abc")
+
+    def test_affinity_out_of_range(self):
+        n = os.cpu_count() or 1
+        with self.assertRaises(bridge.BridgeError):
+            bridge.parse_affinity(str(n))
 
 
 class TestParsing(unittest.TestCase):

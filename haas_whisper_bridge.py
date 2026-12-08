@@ -34,6 +34,7 @@ Amatsukaze からの呼び出し例:
 from __future__ import annotations
 
 import configparser
+import ctypes
 import math
 import os
 import shutil
@@ -47,10 +48,27 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 APP_NAME = "haas-whisper-bridge"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # Amatsukaze と同じく、子プロセスのコンソールを出さない
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+# Windows のプロセス優先度クラス
+PRIORITY_CLASSES = {
+    "normal":       0x00000020,  # NORMAL_PRIORITY_CLASS
+    "below_normal": 0x00004000,  # BELOW_NORMAL_PRIORITY_CLASS
+    "idle":         0x00000040,  # IDLE_PRIORITY_CLASS
+}
+PRIORITY_ALIASES = {
+    "inherit": "inherit", "auto": "inherit", "": "inherit",
+    "引き継ぎ": "inherit", "既定": "inherit",
+    "normal": "normal", "通常": "normal",
+    "below_normal": "below_normal", "below-normal": "below_normal",
+    "belownormal": "below_normal", "below": "below_normal",
+    "low": "below_normal", "lower": "below_normal", "低": "below_normal",
+    "低め": "below_normal",
+    "idle": "idle", "アイドル": "idle", "最低": "idle",
+}
 
 # 正規化レベル: (発話区間の目標 RMS [dBFS], 最大持ち上げ量 [dB])
 # target を下回る区間だけを持ち上げ、大きい区間は減衰させない。
@@ -135,6 +153,13 @@ def fmt_num(x: float) -> str:
     return ("%.3f" % x).rstrip("0").rstrip(".")
 
 
+def _parse_int_arg(value: str, option: str) -> int:
+    try:
+        return int(float(value))
+    except ValueError:
+        raise BridgeError("%s が整数ではありません: %r" % (option, value))
+
+
 def parse_bool(value: Optional[str], default: bool = False) -> bool:
     if value is None:
         return default
@@ -152,6 +177,97 @@ def normalize_level_name(value: Optional[str]) -> str:
         return LEVEL_ALIASES[v]
     raise BridgeError(
         "正規化レベルが不正です: %r (off / weak / medium / strong / max)" % value)
+
+
+def normalize_priority(value: Optional[str], default: str = "inherit") -> str:
+    v = (value or "").strip().strip("\"'").lower()
+    if not v:
+        return default
+    key = v.replace("-", "_").replace(" ", "")
+    if key in PRIORITY_ALIASES:
+        return PRIORITY_ALIASES[key]
+    raise BridgeError(
+        "優先度が不正です: %r (inherit / normal / below_normal / idle)" % value)
+
+
+def parse_affinity(value: Optional[str]) -> int:
+    """CPU affinity 指定をビットマスクに変換する。
+
+    "" / auto / all  -> 0 (制限なし)
+    "5"              -> CPU 5 のみ
+    "0-3"            -> CPU 0,1,2,3
+    "0,2,4"          -> CPU 0,2,4
+    "0x3F"           -> ビットマスク 0x3F
+    """
+    v = (value or "").strip().strip("\"'").lower()
+    if not v or v in ("auto", "all", "none"):
+        return 0
+    try:
+        if v.startswith("0x"):
+            mask = int(v, 16)
+        elif "," in v or "-" in v:
+            mask = 0
+            for part in v.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    start, end = int(a), int(b)
+                    if start > end:
+                        start, end = end, start
+                    if start < 0:
+                        raise ValueError(part)
+                    for i in range(start, end + 1):
+                        mask |= 1 << i
+                else:
+                    i = int(part)
+                    if i < 0:
+                        raise ValueError(part)
+                    mask |= 1 << i
+        else:
+            i = int(v)
+            if i < 0:
+                raise ValueError(v)
+            mask = 1 << i
+    except ValueError:
+        raise BridgeError(
+            "affinity の指定が不正です: %r (例: 5, 0-3, 0,2,4, 0x3F)" % value)
+
+    cpu_count = os.cpu_count() or 1
+    if mask == 0:
+        raise BridgeError("affinity に有効な CPU がありません: %r" % value)
+    if mask >= (1 << cpu_count):
+        raise BridgeError(
+            "affinity がこの PC の CPU 数を超えています: %r (CPU 数 %d)"
+            % (value, cpu_count))
+    return mask
+
+
+def format_affinity(mask: int) -> str:
+    if not mask:
+        return "auto"
+    cpus = [str(i) for i in range(mask.bit_length()) if mask & (1 << i)]
+    return ",".join(cpus)
+
+
+def set_process_affinity(pid: int, mask: int) -> bool:
+    """子プロセスの CPU affinity を設定する (Windows のみ)。"""
+    if os.name != "nt" or not mask:
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    kernel32.SetProcessAffinityMask.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.OpenProcess(0x0200 | 0x0400, False, pid)
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.SetProcessAffinityMask(handle, mask))
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def clean_path(value: Optional[str]) -> Optional[str]:
@@ -304,6 +420,10 @@ class Config:
     vad_threshold: float = 0.5
     device: str = ""
     threads: int = 0
+    process_priority: str = "inherit"
+    process_affinity: int = 0
+    process_affinity_spec: str = ""
+    ffmpeg_priority: str = "inherit"
 
     merge: bool = True
     merge_gap: float = 0.30
@@ -331,6 +451,10 @@ class CliOptions:
     formats: List[str] = field(default_factory=list)
     normalize: Optional[str] = None
     config: Optional[str] = None
+    threads: Optional[int] = None
+    priority: Optional[str] = None
+    affinity: Optional[str] = None
+    ffmpeg_priority: Optional[str] = None
     show_help: bool = False
     show_version: bool = False
 
@@ -366,6 +490,30 @@ def parse_args(argv: List[str]) -> CliOptions:
         elif (a.startswith("--normalize=") or a.startswith("--haas-normalize=")
               or a.startswith("--normalize-level=")):
             cli.normalize = a.split("=", 1)[1]
+        elif a == "--threads":
+            i += 1
+            if i < len(argv):
+                cli.threads = _parse_int_arg(argv[i], "--threads")
+        elif a.startswith("--threads="):
+            cli.threads = _parse_int_arg(a.split("=", 1)[1], "--threads")
+        elif a in ("--priority", "--process-priority"):
+            i += 1
+            if i < len(argv):
+                cli.priority = argv[i]
+        elif a.startswith("--priority=") or a.startswith("--process-priority="):
+            cli.priority = a.split("=", 1)[1]
+        elif a in ("--affinity", "--cpu-affinity"):
+            i += 1
+            if i < len(argv):
+                cli.affinity = argv[i]
+        elif a.startswith("--affinity=") or a.startswith("--cpu-affinity="):
+            cli.affinity = a.split("=", 1)[1]
+        elif a in ("--ffmpeg-priority", "--ffmpeg_priority"):
+            i += 1
+            if i < len(argv):
+                cli.ffmpeg_priority = argv[i]
+        elif a.startswith("--ffmpeg-priority=") or a.startswith("--ffmpeg_priority="):
+            cli.ffmpeg_priority = a.split("=", 1)[1]
         elif a in ("--output_dir", "--output-dir", "-o", "--output"):
             i += 1
             if i < len(argv):
@@ -472,6 +620,15 @@ def load_config(cli: CliOptions) -> Config:
         cfg.merge_gap = _cp_float(cp, "haas", "merge_gap", cfg.merge_gap)
         cfg.merge_max_chars = _cp_int(cp, "haas", "merge_max_chars", cfg.merge_max_chars)
 
+        cfg.process_priority = normalize_priority(
+            _cp_get(cp, "process", "priority", cfg.process_priority),
+            cfg.process_priority)
+        cfg.process_affinity_spec = _cp_get(cp, "process", "affinity", "") or ""
+        cfg.process_affinity = parse_affinity(cfg.process_affinity_spec)
+        cfg.ffmpeg_priority = normalize_priority(
+            _cp_get(cp, "process", "ffmpeg_priority", cfg.ffmpeg_priority),
+            cfg.ffmpeg_priority)
+
         cfg.normalize = normalize_level_name(
             _cp_get(cp, "normalize", "level", cfg.normalize) or cfg.normalize)
         cfg.normalize_engine = (_cp_get(cp, "normalize", "engine", cfg.normalize_engine) or "auto").lower()
@@ -531,6 +688,13 @@ def load_config(cli: CliOptions) -> Config:
             cfg.threads = int(float(env["HAAS_BRIDGE_THREADS"]))
         except ValueError:
             warn("HAAS_BRIDGE_THREADS が整数ではありません")
+    if env.get("HAAS_BRIDGE_PRIORITY") is not None:
+        cfg.process_priority = normalize_priority(env["HAAS_BRIDGE_PRIORITY"])
+    if env.get("HAAS_BRIDGE_AFFINITY") is not None:
+        cfg.process_affinity_spec = env["HAAS_BRIDGE_AFFINITY"]
+        cfg.process_affinity = parse_affinity(cfg.process_affinity_spec)
+    if env.get("HAAS_BRIDGE_FFMPEG_PRIORITY") is not None:
+        cfg.ffmpeg_priority = normalize_priority(env["HAAS_BRIDGE_FFMPEG_PRIORITY"])
     if env.get("HAAS_BRIDGE_NO_MERGE") == "1":
         cfg.merge = False
     if env.get("HAAS_BRIDGE_KEEP_TEMP") == "1":
@@ -542,6 +706,15 @@ def load_config(cli: CliOptions) -> Config:
     # コマンドライン (最優先)
     if cli.normalize is not None:
         cfg.normalize = normalize_level_name(cli.normalize)
+    if cli.threads is not None:
+        cfg.threads = cli.threads
+    if cli.priority is not None:
+        cfg.process_priority = normalize_priority(cli.priority)
+    if cli.affinity is not None:
+        cfg.process_affinity_spec = cli.affinity
+        cfg.process_affinity = parse_affinity(cli.affinity)
+    if cli.ffmpeg_priority is not None:
+        cfg.ffmpeg_priority = normalize_priority(cli.ffmpeg_priority)
     if cli.formats:
         cfg.formats = cli.formats
     if not cfg.formats:
@@ -554,6 +727,8 @@ def load_config(cli: CliOptions) -> Config:
         raise BridgeError("normalize.engine は auto / vad / energy / none のいずれかです")
     if cfg.max_speech_duration <= 0:
         raise BridgeError("max_speech_duration は正の値にしてください")
+    if cfg.threads < 0:
+        raise BridgeError("threads は 0 以上にしてください")
     if not (0.0 <= cfg.vad_threshold <= 1.0):
         raise BridgeError("vad_threshold は 0.0-1.0 にしてください")
     if not (0.0 <= cfg.normalize_vad_threshold <= 1.0):
@@ -606,7 +781,10 @@ def find_tool(label: str, explicit: Optional[str], env_name: str,
         % (label, " / ".join(names), env_name))
 
 
-def run_process(cmd: List[str], cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+def run_process(cmd: List[str], cwd: Optional[str] = None,
+                cfg: Optional[Config] = None,
+                priority: Optional[str] = None,
+                apply_affinity: bool = True) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env.setdefault("SPEECH_NO_UPDATE_CHECK", "1")
     env.setdefault("NO_COLOR", "1")
@@ -620,8 +798,23 @@ def run_process(cmd: List[str], cwd: Optional[str] = None) -> subprocess.Complet
         cwd=cwd,
     )
     if os.name == "nt":
-        kwargs["creationflags"] = CREATE_NO_WINDOW
-    return subprocess.run(cmd, **kwargs)  # type: ignore
+        creationflags = CREATE_NO_WINDOW
+        prio = priority
+        if prio is None and cfg is not None:
+            prio = cfg.process_priority
+        # inherit = Amatsukaze から引き継いだ優先度のまま (既定)
+        if prio and prio != "inherit":
+            creationflags |= PRIORITY_CLASSES[prio]
+        kwargs["creationflags"] = creationflags
+
+    proc = subprocess.Popen(cmd, **kwargs)  # type: ignore
+    if (os.name == "nt" and cfg is not None and apply_affinity
+            and cfg.process_affinity and proc.poll() is None):
+        if not set_process_affinity(proc.pid, cfg.process_affinity):
+            warn("CPU affinity を設定できませんでした: pid=%d mask=%s"
+                 % (proc.pid, cfg.process_affinity_spec or hex(cfg.process_affinity)))
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def tail(text: Optional[str], limit: int = 1200) -> str:
@@ -634,7 +827,7 @@ def tail(text: Optional[str], limit: int = 1200) -> str:
 
 
 def convert_to_wav(input_path: str, wav_path: str, ffmpeg: str,
-                   highpass_hz: int) -> None:
+                   highpass_hz: int, cfg: Optional[Config] = None) -> None:
     cmd = [
         ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-i", input_path,
@@ -649,7 +842,9 @@ def convert_to_wav(input_path: str, wav_path: str, ffmpeg: str,
         cmd += ["-af", ",".join(filters)]
     cmd.append(wav_path)
 
-    r = run_process(cmd)
+    r = run_process(cmd, cfg=cfg,
+                    priority=(cfg.ffmpeg_priority if cfg else None),
+                    apply_affinity=False)
     if r.returncode != 0:
         raise BridgeError("ffmpeg での音声変換に失敗しました:\n%s" % tail(r.stderr))
 
@@ -688,11 +883,15 @@ def run_vad(wav_path: str, speech: str, cfg: Config) -> List[Tuple[float, float]
         "--min-silence-duration-ms", str(cfg.normalize_min_silence_ms),
         "--speech-pad-ms", str(cfg.normalize_pad_ms),
         "--max-speech-duration-s", fmt_num(cfg.max_speech_duration),
+        # 正規化用の下調べは 1 スレッドで十分速い (120 秒の音声で約 0.4 秒)。
+        # ASR の --threads とは分け、CPU 使用を増やさない。
+        "--device", "cpu",
+        "--threads", "1",
     ]
-    r = run_process(base + ["--format", "text", wav_path])
+    r = run_process(base + ["--format", "text", wav_path], cfg=cfg)
     if r.returncode not in (0, 3):
         # 古い speech.cpp には --format が無いことがあるので、外して再試行
-        r = run_process(base + [wav_path])
+        r = run_process(base + [wav_path], cfg=cfg)
     if r.returncode not in (0, 3):
         raise BridgeError("speech vad に失敗しました:\n%s" % tail(r.stderr))
     return parse_vad_stdout(r.stdout)
@@ -912,7 +1111,7 @@ def run_asr(wav_path: str, speech: str, cfg: Config) -> Tuple[str, float]:
         cmd += ["--threads", str(cfg.threads)]
     cmd += ["--timestamps", wav_path]
 
-    r = run_process(cmd)
+    r = run_process(cmd, cfg=cfg)
     if r.returncode == 3:
         warn("speech がモデル上限に達しました (exit 3)。出力できた範囲を使います")
     elif r.returncode != 0:
@@ -1059,14 +1258,16 @@ def process_file(input_path: str, output_dir: Optional[str], formats: List[str],
         log("input: %s" % input_path)
         log("convert: 16kHz mono WAV")
         convert_to_wav(input_path, wav_path,
-                       ffmpeg, cfg.highpass_hz if cfg.normalize != "off" else 0)
+                       ffmpeg, cfg.highpass_hz if cfg.normalize != "off" else 0,
+                       cfg)
 
         if cfg.normalize != "off":
             log("normalize: %s" % cfg.normalize)
             normalize_wav(wav_path, speech, cfg)
 
-        log("asr: model=%s vad=%s device=%s"
-            % (cfg.model, cfg.vad_model or "none", cfg.device or "auto"))
+        log("asr: model=%s vad=%s device=%s threads=%s"
+            % (cfg.model, cfg.vad_model or "none", cfg.device or "auto",
+               cfg.threads or "auto"))
         stdout, duration = run_asr(wav_path, speech, cfg)
         cues = merge_cues(parse_asr_stdout(stdout, duration), cfg)
 
@@ -1110,6 +1311,10 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
   --output_dir DIR       字幕の出力先 (既定: 入力ファイルと同じフォルダ)
   -f srt [vtt]           出力形式 (srt / vtt / txt)
   --normalize LEVEL      音量正規化: off / weak / medium / strong / max
+  --threads N            speech.cpp の CPU スレッド数 (0 = 自動, 並列時は 1 推奨)
+  --priority LEVEL       speech.cpp の優先度: inherit / normal / below_normal / idle
+  --affinity CPUS        speech.cpp の CPU (例: 5, 0-3, 0,2,4, 0x3F)
+  --ffmpeg-priority L    ffmpeg の優先度 (inherit / normal / below_normal / idle)
   --config FILE          設定ファイル (既定: haas-whisper.ini)
   --version              バージョン表示
   --help                 このヘルプ
@@ -1124,7 +1329,8 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
 主な環境変数:
   HAAS_BRIDGE_NORMALIZE, HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG,
   HAAS_BRIDGE_MODEL, HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG,
-  HAAS_BRIDGE_VAD_THRESHOLD, HAAS_BRIDGE_CONFIG
+  HAAS_BRIDGE_VAD_THRESHOLD, HAAS_BRIDGE_THREADS, HAAS_BRIDGE_PRIORITY,
+  HAAS_BRIDGE_AFFINITY, HAAS_BRIDGE_FFMPEG_PRIORITY, HAAS_BRIDGE_CONFIG
 """ % {"name": APP_NAME, "ver": APP_VERSION})
 
 
@@ -1159,6 +1365,9 @@ def main(argv: List[str]) -> int:
             % (cfg.model, cfg.vad_model or "none", cfg.normalize))
         if cfg.config_path:
             log("config: %s" % cfg.config_path)
+        log("process: priority=%s affinity=%s ffmpeg_priority=%s threads=%s"
+            % (cfg.process_priority, format_affinity(cfg.process_affinity),
+               cfg.ffmpeg_priority, cfg.threads or "auto"))
 
         for input_path in cli.inputs:
             process_file(input_path, cli.output_dir, cfg.formats,

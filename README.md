@@ -270,6 +270,99 @@ Haas（および前段の Silero VAD）は、極端に音量が小さい発話�
 `haas-whisper.ini`（UTF-8）を同じフォルダに置きます。
 環境変数とコマンドラインはこのファイルより優先されます。
 
+### 5-1. CPU 使用を抑える（x264/x265 と同時に動かす）
+
+speech.cpp は ASR 本体を GPU (Vulkan) で動かしますが、次の部分は CPU を使います。
+
+- Silero VAD（ASR 前後の発話区間検出）
+- Vulkan ドライバ・トークナイザなどの付随処理
+- ffmpeg の音声変換
+- ブリッジの音量正規化（Python）
+
+このため、x264/x265 と同時に動かすと CPU を奪ってエンコードが遅くなることがあります。
+もっとも効果が大きいのは `[haas] threads = 1` です。次の設定を推奨します。
+
+```ini
+[haas]
+threads = 1
+
+[process]
+priority = idle
+affinity =
+ffmpeg_priority = below_normal
+```
+
+| 設定 | 効果 |
+|---|---|
+| `[haas] threads = 1` | speech.cpp の CPU スレッドを 1 本に制限。CPU 使用が約 1/10 になり、処理時間はむしろ少し速くなる |
+| `[process] priority = idle` | speech.cpp を Windows の Idle 優先度で起動。x264/x265 を最優先にする |
+| `[process] affinity =` | 空欄のまま（全 CPU）。1 CPU に固定すると、x265 がその CPU を使ったとき speech.cpp が極端に遅くなる |
+| `[process] ffmpeg_priority = below_normal` | ffmpeg の音声変換を Below Normal 優先度にする |
+
+#### 実測値（この PC: i5-8500 / UHD630 / haas-ja-v1.0:q4_k / Vulkan0）
+
+2 分の音声を ASR したときの CPU 時間と処理時間です。
+
+| `threads` | CPU 時間 | 処理時間 |
+|---|---|---|
+| `0`（自動） | 39.1 秒 | 18.7 秒 |
+| `1` | **4.0 秒** | **16.6 秒** |
+| `2` | 4.6 秒 | 15.9 秒 |
+| `4` | 16.2 秒 | 16.3 秒 |
+
+自動（`0`）は 6 コア分のスレッドを作り、GPU 推論の裏で CPU を大きく使います。
+`threads = 1` にすると CPU 時間が約 90% 減り、処理時間は逆に短くなりました。
+
+x265（1080p / `--preset slow` / Below Normal）を全コアで動かしながら、
+`threads = 1` で同じ 2 分の音声を処理した結果:
+
+| `priority` | 処理時間 |
+|---|---|
+| `below_normal` | 18.4 秒 |
+| `idle` | 19.5 秒 |
+
+負荷なしの 16.6 秒と比べて、`idle` でも 2 割程度の低下で済みます。
+`idle` の方が x264/x265 への影響は小さいため、並列エンコードでは `idle` を推奨します。
+文字起こしがなかなか終わらない場合は `below_normal` にしてください。
+
+`affinity` の書き方（通常は空欄のままで構いません）:
+
+- `5` → CPU 5 のみ
+- `0-3` → CPU 0〜3
+- `0,2,4` → CPU 0,2,4
+- `0x3F` → ビットマスク
+- 空欄 → 全 CPU（推奨）
+
+CPU 番号は Windows の「タスク マネージャー → パフォーマンス → CPU」で
+確認できます（0 始まり）。
+
+さらに CPU を減らしたい場合:
+
+- `[normalize] engine = energy` にすると、正規化前の VAD をもう 1 回
+  回さずに済みます（`auto` は VAD とエネルギー検出を併用）。
+  ただし正規化用 VAD は 1 スレッドで 2 分の音声を約 0.4 秒で処理するため、
+  節約できる CPU はわずかです。
+- `[normalize] level = off` にすると正規化自体を止められます。
+- `[haas] vad = none` にすると ASR 側の VAD も止まりますが、
+  長い音声の分割ができなくなるため推奨しません。
+
+エンコードしていないときは `threads = 0`、`priority = inherit`、
+`affinity =`（空欄）に戻すと最速になります。
+
+#### Amatsukaze の「Whisper 並列実行」を切る
+
+Amatsukaze のプロファイルに「Whisper を並列実行」(`WhisperParallel`) が
+ある場合、これをオフにすると文字起こしはエンコード完了後に実行されます。
+エンコード中の CPU 競合は完全になくなりますが、全体の完了時間は
+「エンコード時間 + 文字起こし時間」になります。
+並列実行を維持したまま影響を小さくしたい場合は、上記の
+`threads` / `priority` / `affinity` を設定してください。
+
+x265 側でコアを空けたい場合は、プロファイルの x265 オプションに
+`--pools 5` などを追加する方法もあります。ただし Windows の
+スケジューラはコアを固定しないため、`affinity` と併用しても
+完全な予約にはなりません。
+
 ### `[haas]`
 
 | キー | 既定 | 説明 |
@@ -281,10 +374,18 @@ Haas（および前段の Silero VAD）は、極端に音量が小さい発話�
 | `vad_threshold` | `0.5` | ASR 側 VAD のしきい値（0.0–1.0） |
 | `max_speech_duration` | `10` | VAD の最大発話長[秒] |
 | `device` | 空 | `Vulkan0` / `cpu` / `gpu` など。空は自動 |
-| `threads` | `0` | CPU スレッド数。0 は自動 |
+| `threads` | `0` | speech.cpp の CPU スレッド数。0 は自動（CPU を大きく使う）。x264/x265 同時なら 1 |
 | `merge` | `true` | 近接キューを結合する |
 | `merge_gap` | `0.30` | 結合する最大間隔[秒] |
 | `merge_max_chars` | `40` | 結合後の最大文字数 |
+
+### `[process]`
+
+| キー | 既定 | 説明 |
+|---|---|---|
+| `priority` | `inherit` | speech.cpp の優先度: `inherit` / `normal` / `below_normal` / `idle`。`inherit` は Amatsukaze から引き継ぐ |
+| `affinity` | 空 | speech.cpp の CPU。`5` / `0-3` / `0,2,4` / `0x3F`。空は全 CPU（推奨） |
+| `ffmpeg_priority` | `inherit` | ffmpeg の優先度: `inherit` / `normal` / `below_normal` / `idle` |
 
 ### `[normalize]`
 
@@ -322,7 +423,10 @@ Haas（および前段の Silero VAD）は、極端に音量が小さい発話�
 | `HAAS_BRIDGE_MAX_SEG` | VAD 最大発話長[秒] |
 | `HAAS_BRIDGE_VAD_THRESHOLD` | ASR 側 VAD しきい値 |
 | `HAAS_BRIDGE_DEVICE` | 実行デバイス |
-| `HAAS_BRIDGE_THREADS` | CPU スレッド数 |
+| `HAAS_BRIDGE_THREADS` | speech.cpp の CPU スレッド数 |
+| `HAAS_BRIDGE_PRIORITY` | speech.cpp の優先度（`inherit` / `normal` / `below_normal` / `idle`） |
+| `HAAS_BRIDGE_AFFINITY` | speech.cpp の CPU（`5` / `0-3` / `0x3F` など） |
+| `HAAS_BRIDGE_FFMPEG_PRIORITY` | ffmpeg の優先度 |
 | `HAAS_BRIDGE_HIGHPASS` | ハイパス周波数[Hz] |
 | `HAAS_BRIDGE_NO_MERGE` | `1` でキュー結合を無効化 |
 | `HAAS_BRIDGE_KEEP_TEMP` | `1` で中間 WAV を残す |
