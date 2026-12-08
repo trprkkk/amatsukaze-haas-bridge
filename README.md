@@ -295,7 +295,7 @@ ffmpeg_priority = below_normal
 | 設定 | 効果 |
 |---|---|
 | `[haas] threads = 1` | speech.cpp の CPU スレッドを 1 本に制限。CPU 使用が約 1/10 になり、処理時間はむしろ少し速くなる |
-| `[process] priority = idle` | speech.cpp を Windows の Idle 優先度で起動。x264/x265 を最優先にする |
+| `[process] priority = idle` | speech.cpp を Windows の Idle 優先度で起動。x264/x265 より常に下にする |
 | `[process] affinity =` | 空欄のまま（全 CPU）。1 CPU に固定すると、x265 がその CPU を使ったとき speech.cpp が極端に遅くなる |
 | `[process] ffmpeg_priority = below_normal` | ffmpeg の音声変換を Below Normal 優先度にする |
 
@@ -322,8 +322,14 @@ x265（1080p / `--preset slow` / Below Normal）を全コアで動かしなが�
 | `idle` | 19.5 秒 |
 
 負荷なしの 16.6 秒と比べて、`idle` でも 2 割程度の低下で済みます。
-`idle` の方が x264/x265 への影響は小さいため、並列エンコードでは `idle` を推奨します。
-文字起こしがなかなか終わらない場合は `below_normal` にしてください。
+
+**重要:** Amatsukaze は x265 自体を `Below Normal` で起動します（実測）。
+そのため speech を `below_normal` にすると x265 と**同列**になり、CPU を奪い合います。
+x265 を優先したい場合は `idle` にしてください。`idle` なら speech は x265 より常に下になり、
+x265 のスレッドが I/O やメモリ待ちで空いた時間だけを使います。
+
+文字起こしがなかなか終わらない場合だけ `below_normal` にしてください。
+その場合は x265 と対等に CPU を分け合うため、エンコード時間が少し延びます。
 
 `affinity` の書き方（通常は空欄のままで構いません）:
 
