@@ -5,16 +5,16 @@
 
 Amatsukaze（rigaya 改造版）を**改造せずに**、Whisper の代わりに
 [speech.cpp](https://github.com/nyosegawa/speech.cpp) の
-**Haas-ja-v1.0** で日本語字幕を生成するためのブリッジです。
+**Haas-ja-v1.0** / **Kanaria v1.0** で日本語字幕を生成するためのブリッジです。
 実行ファイル名は `haas-whisper.exe`、内部名は haas-whisper-bridge です。
 
 > **English**: A drop-in `faster-whisper-xxl` compatible bridge that lets
-> Amatsukaze generate Japanese subtitles with speech.cpp's Haas-ja-v1.0.
-> It also provides optional per-utterance volume normalization for very
-> quiet speech that Haas would otherwise drop.
+> Amatsukaze generate Japanese subtitles with speech.cpp's Haas-ja-v1.0 or
+> Kanaria v1.0. It also provides optional per-utterance volume normalization
+> for very quiet speech that Haas would otherwise drop.
 
-faster-whisper-xxl と同じコマンドラインを受け取り、内部で Haas を呼び出して
-SRT / VTT を書き出します。さらに、Haas が苦手とする
+faster-whisper-xxl と同じコマンドラインを受け取り、内部で speech.cpp の
+ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Haas が苦手とする
 **「音量の極端に小さい発話が丸ごと抜ける」** 問題への対策として、
 **段階を選べる音量正規化**を実装しています。
 
@@ -25,11 +25,11 @@ SRT / VTT を書き出します。さらに、Haas が苦手とする
 
 ## 1. できること
 
-- Amatsukaze の「Whisper で字幕生成」から Haas-ja-v1.0 を使用
+- Amatsukaze の「Whisper で字幕生成」から Haas-ja-v1.0 / Kanaria v1.0 を使用
 - Amatsukaze 側の改造・再ビルドは不要
 - faster-whisper-xxl 互換の引数
   (`入力 --output_dir DIR -f srt vtt --model ...`) を解釈
-- Haas の出力（セグメント＋時刻）を SRT / VTT に変換
+- ASR の出力（セグメント＋時刻）を SRT / VTT に変換
 - **音量正規化 off / weak / medium / strong / max**
   - 発話区間ごとに RMS を持ち上げる方式
   - 大きい音声はそのまま、小さい発話だけを増幅
@@ -53,8 +53,8 @@ SRT / VTT を書き出します。さらに、Haas が苦手とする
 
 - Windows 10 / 11 (x64)
 - AmatsukazeCLI 1.1.1.9
-- speech.cpp 0.11.3（Windows x64 Vulkan 版）
-- Haas-ja-v1.0 Q4_K
+- speech.cpp 0.19.0（Windows x64 Vulkan 版）
+- Haas-ja-v1.0 Q4_K / Kanaria v1.0 Q8_0
 
 ---
 
@@ -70,7 +70,7 @@ Amatsukaze
             │    ├─ フレームエネルギーでも極小発話を補完
             │    ├─ 候補ごとに無音を削る
             │    └─ 区間 RMS を目標値まで増幅（ピーク制限つき）
-            ├─ speech asr haas-ja-v1.0 --vad silero-vad --timestamps
+            ├─ speech asr <model> --vad silero-vad --timestamps
             │    → TSV (開始秒 / 終了秒 / テキスト)
             └─ 近接キューをマージして SRT / VTT を --output_dir へ出力
 ```
@@ -100,8 +100,9 @@ Windows の `CreateProcess` は `.bat` / `.cmd` を直接実行できないた�
   - `py` ランチャまたは `python` が PATH にあること
 - [speech.cpp](https://github.com/nyosegawa/speech.cpp/releases/latest)
   - Windows x64 Vulkan 版 (`speech-<版>-windows-x64-vulkan.zip`)
+  - Kanaria v1.0 を使う場合は 0.18.0 以降（0.17.0 で追加、0.18.0 で音声の前後処理が改善。0.19.0 で確認）
 - ffmpeg.exe
-- Haas-ja-v1.0 モデル（約 0.35–0.66 GB）
+- Haas-ja-v1.0 モデル（約 0.35–0.66 GB）または Kanaria v1.0 モデル（約 0.28 GB）
 - silero-vad モデル（約 1.2 MB）
 
 ### 3-2. ファイルを配置
@@ -122,6 +123,7 @@ amatsukaze-haas-bridge\
   haas-whisper.bat              ← 手動テスト用
   speech.exe                    ← speech.cpp の Windows 版
   speech.dll
+  ggml*.dll                     ← speech.cpp の Windows 版に同梱
   ffmpeg.exe                    ← 別の場所でも可（設定で指定）
   launcher\haas-whisper-launcher.cs
   build-launcher.bat
@@ -142,6 +144,12 @@ speech.exe pull haas-ja-v1.0
 speech.exe pull silero-vad
 ```
 
+Kanaria v1.0 を使う場合は、Haas の代わりに（または追加で）次を実行します。
+
+```bat
+speech.exe pull kanaria-v1.0
+```
+
 容量を抑えたい場合:
 
 ```bat
@@ -151,7 +159,32 @@ speech.exe pull haas-ja-v1.0:q4_k
 その場合は `haas-whisper.ini` の `model` を
 `haas-ja-v1.0:q4_k` に変更してください。
 
-### 3-4. 単体で動作確認
+### 3-4. Kanaria v1.0 を使う
+
+Kanaria v1.0 は speech.cpp 0.18.0 以降（0.19.0 で確認）で使えます。
+モデルは約 0.28 GB の Q8_0 を既定で取得します。
+
+```ini
+[haas]
+model = kanaria-v1.0
+```
+
+または環境変数 `HAAS_BRIDGE_MODEL=kanaria-v1.0` で指定します。
+Haas に戻すときは `model = haas-ja-v1.0` または
+`model = haas-ja-v1.0:q4_k` にします。
+
+- `threads = 1` / `priority = idle` / `device = Vulkan0` など、
+  CPU を抑える設定は Haas と同じです。
+- Kanaria は句読点付きの日本語を出力します。数字の表記などは Haas と
+  変わるため、出力を見比べて選んでください。
+- `kanaria-v1.0:q4_k`（約 0.17 GB）は、この PC では長い区間が結合されて
+  時刻が崩れる例がありました。Q8_0 を推奨します。
+- 既定ではデコードを CPU で行います（`decode_on_cpu = true`）。
+  この PC（iGPU）では既定が最速でした。dGPU を使う場合は
+  `speech asr kanaria-v1.0 --decode-on-cpu=false ...` を直接実行して
+  比較してから設定を選んでください。
+
+### 3-5. 単体で動作確認
 
 ```bat
 haas-whisper.exe "input.wav" --output_dir "out" -f srt --normalize medium
@@ -160,7 +193,7 @@ haas-whisper.exe "input.wav" --output_dir "out" -f srt --normalize medium
 `out\input.srt` ができれば成功です。
 `input.aac` / `.mp4` / `.ts` なども ffmpeg が読める形式なら直接渡せます。
 
-### 3-5. Amatsukaze の設定
+### 3-6. Amatsukaze の設定
 
 1. **基本設定タブ → Whisper のパス**
    - `...\haas-whisper.exe` を指定
@@ -183,7 +216,7 @@ haas-whisper.exe "input.wav" --output_dir "out" -f srt --normalize medium
 
 ### 4-1. なぜ必要か
 
-Haas（および前段の Silero VAD）は、極端に音量が小さい発話を
+ASR（Haas / Kanaria）や前段の Silero VAD は、極端に音量が小さい発話を
 「無音」または「認識対象外」と判断して、丸ごと落とすことがあります。
 ファイル全体を一律に大きくするだけでは、大きい発話と小さい発話が
 混在する番組では解決しません。
@@ -323,6 +356,14 @@ x265（1080p / `--preset slow` / Below Normal）を全コアで動かしなが�
 
 負荷なしの 16.6 秒と比べて、`idle` でも 2 割程度の低下で済みます。
 
+同じ PC（i5-8500 / UHD630）で 49 秒の音声を VAD なし・`threads = 1`・
+`Vulkan0`・通常優先度で直接 ASR した比較では、Kanaria v1.0（Q8_0）は
+Haas-ja-v1.0:q4_k より速く、CPU 時間も少なくなりました
+（Kanaria: 6.3 秒 / CPU 2.0 秒 / RTFx 8.8、Haas: 11.9 秒 / CPU 3.0 秒 / RTFx 4.8。
+どちらもモデル読み込み込み）。Kanaria は既定の `decode_on_cpu = true` が
+この iGPU では最速で、`--decode-on-cpu=false` は 9.5 秒 / CPU 5.3 秒、
+`Vulkan1`（GTX 750 Ti）は 13.9 秒と遅くなりました。
+
 **重要:** Amatsukaze は x265 自体を `Below Normal` で起動します（実測）。
 そのため speech を `below_normal` にすると x265 と**同列**になり、CPU を奪い合います。
 x265 を優先したい場合は `idle` にしてください。`idle` なら speech は x265 より常に下になり、
@@ -375,7 +416,7 @@ x265 側でコアを空けたい場合は、プロファイルの x265 オプシ
 |---|---|---|
 | `speech` | 空 | `speech.exe` のパス。空なら同じフォルダ→PATH |
 | `ffmpeg` | 空 | `ffmpeg.exe` のパス。空なら同じフォルダ→PATH |
-| `model` | `haas-ja-v1.0` | モデル名または `.gguf` パス |
+| `model` | `haas-ja-v1.0` | モデル名または `.gguf` パス。Kanaria は `kanaria-v1.0`（speech.cpp 0.18.0 以降） |
 | `vad` | `silero-vad` | 発話区間検出モデル。`none` で無効 |
 | `vad_threshold` | `0.5` | ASR 側 VAD のしきい値（0.0–1.0） |
 | `max_speech_duration` | `10` | VAD の最大発話長[秒] |
@@ -479,6 +520,7 @@ haas-whisper.exe "input.aac" --output_dir "out" -f srt --normalize medium
    ```bat
    speech.exe asr haas-ja-v1.0 --vad silero-vad --timestamps input.wav
    ```
+   Kanaria の場合は `haas-ja-v1.0` を `kanaria-v1.0` に置き換えます。
 - Amatsukaze は 0 バイトの SRT を削除します。発話なしの場合は正常です
 
 ### 小さい発話がまだ抜ける
@@ -506,8 +548,8 @@ Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CP
 
 ## 8. 既知の制限
 
-- **日本語専用**です。Haas-ja は日本語モデルです。
-- Haas の固有名詞辞書（`--keywords`）は使いません。
+- **日本語専用**です。Haas-ja / Kanaria はどちらも日本語モデルです。
+- Haas の固有名詞辞書（`--keywords`）や Kanaria の hotwords は使いません。
   speech.cpp の仕様上、`--keywords` と `--timestamps` は併用できません。
 - 出力は SRT / VTT / TXT です。ASS や JSON は書きません。
 - Amatsukaze の「Whisper モデル」選択は無視されます。
@@ -518,8 +560,10 @@ Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CP
   一緒に大きくなります。通常は `medium` / `strong` を推奨します。
 - AmatsukazeCLI 1.1.1.9 + speech.cpp 0.11.3 + Haas-ja-v1.0 Q4_K で、
   実際の Amatsukaze 処理経路（Whisper 起動 → SRT/VTT 出力 → MKV mux）を
-  確認済みです。ただし、すべての Amatsukaze バージョン・プロファイルでの
-  動作を保証するものではありません。
+  確認済みです。speech.cpp 0.19.0 では、Haas-ja-v1.0 Q4_K と
+  Kanaria v1.0 Q8_0 の SRT/VTT 出力（無音時の空出力を含む）を
+  ブリッジ経由で確認しました。ただし、すべての Amatsukaze バージョン・
+  プロファイルでの動作を保証するものではありません。
 
 ---
 
@@ -563,6 +607,6 @@ Windows 同梱の `csc.exe`（.NET Framework 4.x）で
 このブリッジ（Python スクリプト、ランチャ、設定ファイル、テスト）は
 **MIT ライセンス**で公開します。詳細は [LICENSE](LICENSE) を参照してください。
 
-speech.cpp、Haas-ja-v1.0、Silero VAD、ffmpeg、Amatsukaze は
-それぞれの配布元のライセンスに従ってください。
+speech.cpp、Haas-ja-v1.0、Kanaria v1.0（Apache-2.0）、Silero VAD、ffmpeg、
+Amatsukaze はそれぞれの配布元のライセンスに従ってください。
 本リポジトリには、これらのバイナリやモデルファイルは含まれません。

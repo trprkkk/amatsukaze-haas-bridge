@@ -230,6 +230,17 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(cues[0], (1.0, 2.5, "こんにちは"))
         self.assertEqual(cues[1], (0.0, 10.0, "時刻なし"))
 
+    def test_kanaria_tsv(self):
+        # Kanaria も --timestamps で FILE<TAB>START<TAB>END<TAB>TEXT を返す。
+        text = ("C:\\a b\\音声.wav\t0.080\t6.240\tこんにちは。\n"
+                "C:\\a b\\音声.wav\t6.840\t10.320\t今日は金曜日です。\n"
+                "\n")
+        cues = bridge.parse_asr_stdout(text, 49.171)
+        self.assertEqual(cues, [
+            (0.08, 6.24, "こんにちは。"),
+            (6.84, 10.32, "今日は金曜日です。"),
+        ])
+
     def test_merge_cues(self):
         cfg = bridge.Config()
         cues = [(0.0, 1.0, "あ"), (1.1, 2.0, "い"), (5.0, 6.0, "う")]
