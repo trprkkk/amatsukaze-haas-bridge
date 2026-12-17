@@ -74,6 +74,14 @@ class TestArguments(unittest.TestCase):
         cli = bridge.parse_args(["in.wav", "--normalize=max"])
         self.assertEqual(cli.normalize, "max")
 
+    def test_wrap_options(self):
+        cli = bridge.parse_args(["in.wav", "--no-wrap", "--wrap-chars", "24"])
+        self.assertIs(cli.wrap, False)
+        self.assertEqual(cli.wrap_max_chars, 24)
+        cli = bridge.parse_args(["in.wav", "--wrap", "--max-line-chars=18"])
+        self.assertIs(cli.wrap, True)
+        self.assertEqual(cli.wrap_max_chars, 18)
+
     def test_unknown_option_value_is_not_input(self):
         cli = bridge.parse_args(["in.wav", "--foo", "bar", "--output_dir", "out"])
         self.assertEqual(cli.inputs, ["in.wav"])
@@ -183,6 +191,33 @@ ffmpeg_priority = below_normal
             self.assertEqual(cfg.process_affinity, 1)
             self.assertEqual(cfg.ffmpeg_priority, "idle")
 
+    def test_output_wrap_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "haas-whisper.ini")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("""[output]
+wrap = false
+max_line_chars = 24
+""")
+            cli = bridge.CliOptions(config=path)
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(cli)
+            self.assertIs(cfg.wrap, False)
+            self.assertEqual(cfg.wrap_max_chars, 24)
+
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                os.environ["HAAS_BRIDGE_WRAP"] = "1"
+                os.environ["HAAS_BRIDGE_MAX_LINE_CHARS"] = "18"
+                cfg = bridge.load_config(cli)
+            self.assertIs(cfg.wrap, True)
+            self.assertEqual(cfg.wrap_max_chars, 18)
+
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(bridge.CliOptions(
+                    config=path, wrap=False, wrap_max_chars=22))
+            self.assertIs(cfg.wrap, False)
+            self.assertEqual(cfg.wrap_max_chars, 22)
+
 
 class TestProcessControl(unittest.TestCase):
     def test_priority_aliases(self):
@@ -250,6 +285,56 @@ class TestParsing(unittest.TestCase):
     def test_fmt_ts(self):
         self.assertEqual(bridge.fmt_ts(3661.234, ","), "01:01:01,234")
         self.assertEqual(bridge.fmt_ts(0.0, "."), "00:00:00.000")
+
+
+class TestWrapping(unittest.TestCase):
+    def test_short_text_unchanged(self):
+        self.assertEqual(bridge.wrap_subtitle_text("こんにちは", 20),
+                         "こんにちは")
+
+    def test_wraps_long_japanese_balanced(self):
+        wrapped = bridge.wrap_subtitle_text("あ" * 40, 20)
+        self.assertEqual(wrapped.split("\n"), ["あ" * 20, "あ" * 20])
+
+    def test_prefers_punctuation_and_respects_kinsoku(self):
+        text = "あ" * 19 + "。" + "い" * 19
+        lines = bridge.wrap_subtitle_text(text, 20)
+        self.assertEqual(len(lines.split("\n")), 2)
+        self.assertTrue(all(len(line) <= 20 for line in lines.split("\n")))
+        self.assertFalse(lines.split("\n")[1].startswith("。"))
+
+    def test_halfwidth_counts_as_half(self):
+        self.assertEqual(bridge.wrap_subtitle_text("A" * 40, 20), "A" * 40)
+        wrapped = bridge.wrap_subtitle_text("A" * 41, 20)
+        lines = wrapped.split("\n")
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all(len(line) <= 40 for line in lines))
+        self.assertEqual("".join(lines), "A" * 41)
+
+    def test_writers_wrap_and_can_disable(self):
+        cues = [(0.0, 2.0, "あ" * 40)]
+        with tempfile.TemporaryDirectory() as td:
+            srt = os.path.join(td, "a.srt")
+            vtt = os.path.join(td, "a.vtt")
+            txt = os.path.join(td, "a.txt")
+            bridge.write_srt(cues, srt)
+            bridge.write_vtt(cues, vtt)
+            bridge.write_txt(cues, txt)
+            with open(srt, encoding="utf-8") as f:
+                self.assertIn("あ" * 20 + "\n" + "あ" * 20, f.read())
+            with open(vtt, encoding="utf-8") as f:
+                self.assertIn("あ" * 20 + "\n" + "あ" * 20, f.read())
+            with open(txt, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), "あ" * 40)
+
+            cfg = bridge.Config()
+            cfg.wrap = False
+            nowrap = os.path.join(td, "b.srt")
+            bridge.write_srt(cues, nowrap, cfg)
+            with open(nowrap, encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("あ" * 40, content)
+            self.assertNotIn("あ" * 20 + "\n" + "あ" * 20, content)
 
 
 class TestNormalization(unittest.TestCase):

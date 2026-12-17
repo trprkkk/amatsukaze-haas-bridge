@@ -30,6 +30,9 @@ ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Ha
 - faster-whisper-xxl 互換の引数
   (`入力 --output_dir DIR -f srt vtt --model ...`) を解釈
 - ASR の出力（セグメント＋時刻）を SRT / VTT に変換
+- 長い字幕を画面上で見切れないよう自動改行
+  - 全角20文字相当を目安に、句読点や空白を優先して折り返し
+  - `[output] wrap = false` / `--no-wrap` で無効化可能
 - **音量正規化 off / weak / medium / strong / max**
   - 発話区間ごとに RMS を持ち上げる方式
   - 大きい音声はそのまま、小さい発話だけを増幅
@@ -72,7 +75,8 @@ Amatsukaze
             │    └─ 区間 RMS を目標値まで増幅（ピーク制限つき）
             ├─ speech asr <model> --vad silero-vad --timestamps
             │    → TSV (開始秒 / 終了秒 / テキスト)
-            └─ 近接キューをマージして SRT / VTT を --output_dir へ出力
+            └─ 近接キューをマージし、長い行を自動改行して
+               SRT / VTT を --output_dir へ出力
 ```
 
 Amatsukaze から渡される `--model large-v3-turbo` などは読み捨てます。
@@ -410,6 +414,25 @@ x265 側でコアを空けたい場合は、プロファイルの x265 オプシ
 スケジューラはコアを固定しないため、`affinity` と併用しても
 完全な予約にはなりません。
 
+### 5-2. 字幕の自動改行
+
+MPC-BE などで長い字幕が画面の端で切れるのを防ぐため、SRT / VTT の
+長い行を自動で折り返します。既定では有効で、全角20文字相当を
+1行の上限にします。
+
+```ini
+[output]
+wrap = true
+max_line_chars = 20
+```
+
+- 句読点や空白を優先し、なるべく左右の行の長さを揃えて改行します。
+- 行頭に `、` `。` などの句読点が来ないよう、簡易的な禁則処理をします。
+- 半角文字は 0.5 文字として数えます（`max_line_chars = 20` なら半角40文字）。
+- 無効化する場合は `wrap = false`、または `--no-wrap` を指定します。
+- 1行の長さは `--wrap-chars 24` のようにコマンドラインでも変更できます。
+- TXT 出力は改行せず、1発話1行のままです。
+
 ### `[haas]`
 
 | キー | 既定 | 説明 |
@@ -452,6 +475,8 @@ x265 側でコアを空けたい場合は、プロファイルの x265 オプシ
 
 | キー | 既定 | 説明 |
 |---|---|---|
+| `wrap` | `true` | 長い字幕を自動改行（SRT / VTT） |
+| `max_line_chars` | `20` | 1行の最大文字数（全角換算、半角は 0.5 文字） |
 | `formats` | `srt` | `-f` が無いときの出力形式 |
 
 ---
@@ -476,6 +501,8 @@ x265 側でコアを空けたい場合は、プロファイルの x265 オプシ
 | `HAAS_BRIDGE_FFMPEG_PRIORITY` | ffmpeg の優先度 |
 | `HAAS_BRIDGE_HIGHPASS` | ハイパス周波数[Hz] |
 | `HAAS_BRIDGE_NO_MERGE` | `1` でキュー結合を無効化 |
+| `HAAS_BRIDGE_WRAP` | `0` で字幕の自動改行を無効化 |
+| `HAAS_BRIDGE_MAX_LINE_CHARS` | 1行の最大文字数（全角換算） |
 | `HAAS_BRIDGE_KEEP_TEMP` | `1` で中間 WAV を残す |
 | `HAAS_BRIDGE_FORMATS` | `-f` が無いときの出力形式 |
 | `HAAS_BRIDGE_CONFIG` | 設定ファイルのパス |

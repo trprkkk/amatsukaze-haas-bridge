@@ -22,12 +22,14 @@ Amatsukaze からの呼び出し例:
   3. speech asr haas-ja-v1.0 --vad silero-vad --timestamps で TSV 取得
      (TSV形式: ファイル名 \t 開始秒 \t 終了秒 \t テキスト)
   4. 近接キューを軽くマージして SRT / VTT を --output_dir に書き出す
+     (長い字幕は読みやすい位置で自動改行する)
   5. 成功時は終了コード 0 (Amatsukaze は終了コードを厳密にチェックする)
 
 設定は haas-whisper.ini、環境変数、コマンドラインの順で上書きできる。
   HAAS_BRIDGE_NORMALIZE=off|weak|medium|strong|max
   HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG, HAAS_BRIDGE_MODEL,
   HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG, HAAS_BRIDGE_VAD_THRESHOLD,
+  HAAS_BRIDGE_WRAP, HAAS_BRIDGE_MAX_LINE_CHARS,
   HAAS_BRIDGE_CONFIG, HAAS_BRIDGE_KEEP_TEMP
 """
 
@@ -42,13 +44,14 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import unicodedata
 import wave
 from array import array
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 APP_NAME = "haas-whisper-bridge"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 # Amatsukaze と同じく、子プロセスのコンソールを出さない
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -428,6 +431,8 @@ class Config:
     merge: bool = True
     merge_gap: float = 0.30
     merge_max_chars: int = 40
+    wrap: bool = True
+    wrap_max_chars: int = 20
 
     normalize: str = "off"
     normalize_engine: str = "auto"       # auto / vad / energy / none
@@ -455,6 +460,8 @@ class CliOptions:
     priority: Optional[str] = None
     affinity: Optional[str] = None
     ffmpeg_priority: Optional[str] = None
+    wrap: Optional[bool] = None
+    wrap_max_chars: Optional[int] = None
     show_help: bool = False
     show_version: bool = False
 
@@ -514,6 +521,16 @@ def parse_args(argv: List[str]) -> CliOptions:
                 cli.ffmpeg_priority = argv[i]
         elif a.startswith("--ffmpeg-priority=") or a.startswith("--ffmpeg_priority="):
             cli.ffmpeg_priority = a.split("=", 1)[1]
+        elif a in ("--no-wrap", "--no-wrap-lines"):
+            cli.wrap = False
+        elif a == "--wrap":
+            cli.wrap = True
+        elif a in ("--wrap-chars", "--max-line-chars"):
+            i += 1
+            if i < len(argv):
+                cli.wrap_max_chars = _parse_int_arg(argv[i], a)
+        elif a.startswith("--wrap-chars=") or a.startswith("--max-line-chars="):
+            cli.wrap_max_chars = _parse_int_arg(a.split("=", 1)[1], "--wrap-chars")
         elif a in ("--output_dir", "--output-dir", "-o", "--output"):
             i += 1
             if i < len(argv):
@@ -619,6 +636,8 @@ def load_config(cli: CliOptions) -> Config:
         cfg.merge = parse_bool(_cp_get(cp, "haas", "merge"), cfg.merge)
         cfg.merge_gap = _cp_float(cp, "haas", "merge_gap", cfg.merge_gap)
         cfg.merge_max_chars = _cp_int(cp, "haas", "merge_max_chars", cfg.merge_max_chars)
+        cfg.wrap = parse_bool(_cp_get(cp, "output", "wrap"), cfg.wrap)
+        cfg.wrap_max_chars = _cp_int(cp, "output", "max_line_chars", cfg.wrap_max_chars)
 
         cfg.process_priority = normalize_priority(
             _cp_get(cp, "process", "priority", cfg.process_priority),
@@ -697,6 +716,13 @@ def load_config(cli: CliOptions) -> Config:
         cfg.ffmpeg_priority = normalize_priority(env["HAAS_BRIDGE_FFMPEG_PRIORITY"])
     if env.get("HAAS_BRIDGE_NO_MERGE") == "1":
         cfg.merge = False
+    if env.get("HAAS_BRIDGE_WRAP") is not None:
+        cfg.wrap = parse_bool(env.get("HAAS_BRIDGE_WRAP"), cfg.wrap)
+    if env.get("HAAS_BRIDGE_MAX_LINE_CHARS"):
+        try:
+            cfg.wrap_max_chars = int(float(env["HAAS_BRIDGE_MAX_LINE_CHARS"]))
+        except ValueError:
+            warn("HAAS_BRIDGE_MAX_LINE_CHARS が整数ではありません")
     if env.get("HAAS_BRIDGE_KEEP_TEMP") == "1":
         cfg.keep_temp = True
     if env.get("HAAS_BRIDGE_FORMATS"):
@@ -717,6 +743,10 @@ def load_config(cli: CliOptions) -> Config:
         cfg.ffmpeg_priority = normalize_priority(cli.ffmpeg_priority)
     if cli.formats:
         cfg.formats = cli.formats
+    if cli.wrap is not None:
+        cfg.wrap = cli.wrap
+    if cli.wrap_max_chars is not None:
+        cfg.wrap_max_chars = cli.wrap_max_chars
     if not cfg.formats:
         cfg.formats = ["srt"]
 
@@ -737,6 +767,8 @@ def load_config(cli: CliOptions) -> Config:
         cfg.highpass_hz = 0
     if cfg.merge_max_chars < 1:
         cfg.merge_max_chars = 1
+    if cfg.wrap_max_chars < 1:
+        raise BridgeError("max_line_chars は 1 以上にしてください")
 
     tool_base = os.path.dirname(cfg.config_path) if cfg.config_path else base_dir()
     cfg.speech = resolve_tool_path(cfg.speech, tool_base)
@@ -1198,23 +1230,143 @@ def _safe_text(text: str) -> str:
     return text.replace("\r", " ").replace("\n", " ").strip()
 
 
-def write_srt(cues: List[Tuple[float, float, str]], path: str) -> None:
+# 自動改行で行頭・行末に置かない文字 (簡易禁則処理)
+WRAP_NO_LINE_START = frozenset(
+    "、。，．・：；？！ゞゝヽヾー）〕］｝〉》」』】〙〗〟’”｠»,.;:!?)]}")
+WRAP_NO_LINE_END = frozenset("（〔［｛〈《「『【〘〖〝‘“｟«([{")
+WRAP_PUNCT_BREAK = frozenset("、。，．！？!?；;：:,")
+
+
+def _char_width(ch: str) -> int:
+    """字幕の表示幅。全角=2、半角=1 (max_chars=20 で全角20文字)。"""
+    if ch in ("\u200b", "\ufeff") or unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F", "A") else 1
+
+
+def _text_width(text: str) -> int:
+    return sum(_char_width(ch) for ch in text)
+
+
+def _splits_ascii_word(text: str, i: int) -> bool:
+    a = text[i - 1]
+    b = text[i]
+
+    def is_word(c: str) -> bool:
+        return c.isascii() and (c.isalnum() or c in "_'-")
+
+    if is_word(a) and is_word(b):
+        return True
+    # 1.0 や 1,000 の途中で切らない
+    if a.isdigit() and b in ".," and i + 1 < len(text) and text[i + 1].isdigit():
+        return True
+    if b.isdigit() and a in ".," and i >= 2 and text[i - 2].isdigit():
+        return True
+    return False
+
+
+def wrap_subtitle_text(text: str, max_chars: int = 20) -> str:
+    """長い字幕を読みやすい位置で複数行に折り返す。
+
+    max_chars は全角文字換算の1行あたり文字数 (半角は 0.5 文字)。
+    句読点や空白を優先し、なければ左右の長さが揃う位置で改行する。
+    """
+    flat = _safe_text(text)
+    if not flat:
+        return ""
+    max_units = max(1, int(max_chars)) * 2
+    if _text_width(flat) <= max_units:
+        return flat
+
+    lines: List[str] = []
+    remaining = flat
+    while remaining:
+        remaining = remaining.lstrip()
+        if not remaining:
+            break
+        if _text_width(remaining) <= max_units:
+            lines.append(remaining.rstrip())
+            break
+
+        widths = [0]
+        for ch in remaining:
+            widths.append(widths[-1] + _char_width(ch))
+        total_units = widths[-1]
+        n_lines = (total_units + max_units - 1) // max_units
+        target = total_units / float(n_lines)
+        min_units = max(1, total_units - (n_lines - 1) * max_units)
+
+        best_score: Optional[float] = None
+        best_i: Optional[int] = None
+        for i in range(1, len(remaining)):
+            w = widths[i]
+            if w > max_units:
+                break
+            if w < min_units:
+                continue
+            prev_ch = remaining[i - 1]
+            next_ch = remaining[i]
+            if next_ch in WRAP_NO_LINE_START or prev_ch in WRAP_NO_LINE_END:
+                continue
+            score = -abs(w - target)
+            if prev_ch in WRAP_PUNCT_BREAK:
+                score += max_units * 0.25
+            elif prev_ch in (" ", "\t"):
+                score += max_units * 0.15
+            if _splits_ascii_word(remaining, i):
+                score -= max_units * 0.50
+            if best_score is None or score > best_score:
+                best_score = score
+                best_i = i
+
+        if best_i is None:
+            # 禁則だけで候補がなくなった場合の保険
+            best_i = 1
+            for i in range(1, len(remaining)):
+                if widths[i] > max_units:
+                    break
+                best_i = i
+
+        line = remaining[:best_i].rstrip()
+        if not line:
+            line = remaining[:1]
+            best_i = 1
+        lines.append(line)
+        remaining = remaining[best_i:].lstrip()
+    return "\n".join(lines)
+
+
+def format_subtitle_text(text: str, cfg: Config) -> str:
+    if cfg.wrap:
+        return wrap_subtitle_text(text, cfg.wrap_max_chars)
+    return _safe_text(text)
+
+
+def write_srt(cues: List[Tuple[float, float, str]], path: str,
+              cfg: Optional[Config] = None) -> None:
+    if cfg is None:
+        cfg = Config()
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         if not cues:
             return
         for idx, (start, end, text) in enumerate(cues, 1):
             f.write("%d\n%s --> %s\n%s\n\n"
-                    % (idx, fmt_ts(start, ","), fmt_ts(end, ","), _safe_text(text)))
+                    % (idx, fmt_ts(start, ","), fmt_ts(end, ","),
+                       format_subtitle_text(text, cfg)))
 
 
-def write_vtt(cues: List[Tuple[float, float, str]], path: str) -> None:
+def write_vtt(cues: List[Tuple[float, float, str]], path: str,
+              cfg: Optional[Config] = None) -> None:
+    if cfg is None:
+        cfg = Config()
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         if not cues:
             return
         f.write("WEBVTT\n\n")
         for start, end, text in cues:
             f.write("%s --> %s\n%s\n\n"
-                    % (fmt_ts(start, "."), fmt_ts(end, "."), _safe_text(text)))
+                    % (fmt_ts(start, "."), fmt_ts(end, "."),
+                       format_subtitle_text(text, cfg)))
 
 
 def write_txt(cues: List[Tuple[float, float, str]], path: str) -> None:
@@ -1276,9 +1428,9 @@ def process_file(input_path: str, output_dir: Optional[str], formats: List[str],
         for fmt in formats:
             path = os.path.join(outdir, stem + "." + fmt)
             if fmt == "srt":
-                write_srt(cues, path)
+                write_srt(cues, path, cfg)
             elif fmt == "vtt":
-                write_vtt(cues, path)
+                write_vtt(cues, path, cfg)
             elif fmt == "txt":
                 write_txt(cues, path)
             else:
@@ -1315,6 +1467,8 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
   --priority LEVEL       speech.cpp の優先度: inherit / normal / below_normal / idle
   --affinity CPUS        speech.cpp の CPU (例: 5, 0-3, 0,2,4, 0x3F)
   --ffmpeg-priority L    ffmpeg の優先度 (inherit / normal / below_normal / idle)
+  --wrap-chars N         字幕1行の最大文字数 (全角換算, 既定: 20)
+  --no-wrap              字幕の自動改行を無効化 (従来と同じ1行)
   --config FILE          設定ファイル (既定: haas-whisper.ini)
   --version              バージョン表示
   --help                 このヘルプ
@@ -1330,7 +1484,8 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
   HAAS_BRIDGE_NORMALIZE, HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG,
   HAAS_BRIDGE_MODEL, HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG,
   HAAS_BRIDGE_VAD_THRESHOLD, HAAS_BRIDGE_THREADS, HAAS_BRIDGE_PRIORITY,
-  HAAS_BRIDGE_AFFINITY, HAAS_BRIDGE_FFMPEG_PRIORITY, HAAS_BRIDGE_CONFIG
+  HAAS_BRIDGE_AFFINITY, HAAS_BRIDGE_FFMPEG_PRIORITY, HAAS_BRIDGE_CONFIG,
+  HAAS_BRIDGE_WRAP, HAAS_BRIDGE_MAX_LINE_CHARS
 """ % {"name": APP_NAME, "ver": APP_VERSION})
 
 
@@ -1368,6 +1523,10 @@ def main(argv: List[str]) -> int:
         log("process: priority=%s affinity=%s ffmpeg_priority=%s threads=%s"
             % (cfg.process_priority, format_affinity(cfg.process_affinity),
                cfg.ffmpeg_priority, cfg.threads or "auto"))
+        if cfg.wrap:
+            log("wrap: on max_line_chars=%d" % cfg.wrap_max_chars)
+        else:
+            log("wrap: off")
 
         for input_path in cli.inputs:
             process_file(input_path, cli.output_dir, cfg.formats,
