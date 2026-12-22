@@ -5,13 +5,15 @@
 
 Amatsukaze（rigaya 改造版）を**改造せずに**、Whisper の代わりに
 [speech.cpp](https://github.com/nyosegawa/speech.cpp) の
-**Haas-ja-v1.0** / **Kanaria v1.0** で日本語字幕を生成するためのブリッジです。
+**Haas-ja-v1.5**（旧 Haas-ja-v1.0 も対応）/ **Kanaria v1.0** で
+日本語字幕を生成するためのブリッジです。
 実行ファイル名は `haas-whisper.exe`、内部名は haas-whisper-bridge です。
 
 > **English**: A drop-in `faster-whisper-xxl` compatible bridge that lets
-> Amatsukaze generate Japanese subtitles with speech.cpp's Haas-ja-v1.0 or
-> Kanaria v1.0. It also provides optional per-utterance volume normalization
-> for very quiet speech that Haas would otherwise drop.
+> Amatsukaze generate Japanese subtitles with speech.cpp's Haas-ja-v1.5
+> (or earlier Haas-ja-v1.0) and Kanaria v1.0. It also provides optional
+> per-utterance volume normalization for very quiet speech, Kanaria `beam`
+> decoding, and Haas `keywords` custom vocabulary.
 
 faster-whisper-xxl と同じコマンドラインを受け取り、内部で speech.cpp の
 ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Haas が苦手とする
@@ -25,11 +27,16 @@ ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Ha
 
 ## 1. できること
 
-- Amatsukaze の「Whisper で字幕生成」から Haas-ja-v1.0 / Kanaria v1.0 を使用
+- Amatsukaze の「Whisper で字幕生成」から Haas-ja-v1.5 / Haas-ja-v1.0 / Kanaria v1.0 を使用
 - Amatsukaze 側の改造・再ビルドは不要
 - faster-whisper-xxl 互換の引数
   (`入力 --output_dir DIR -f srt vtt --model ...`) を解釈
 - ASR の出力（セグメント＋時刻）を SRT / VTT に変換
+- Kanaria v1.0 の `decoding`（greedy / beam）を設定・CLI から指定可能
+- Haas の `keywords`（カスタム語彙）、`keywords_alpha`、`keywords_guard` に対応
+  - `keywords_file` で語彙ファイルを読み込み可能
+  - speech.cpp の仕様で `keywords` と `--timestamps` は併用できないため、
+    VAD 区間ごとに認識して区間時刻を字幕に割り当てる
 - 長い字幕を画面上で見切れないよう自動改行
   - 全角20文字相当を目安に、句読点や空白を優先して折り返し
   - `[output] wrap = false` / `--no-wrap` で無効化可能
@@ -56,8 +63,9 @@ ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Ha
 
 - Windows 10 / 11 (x64)
 - AmatsukazeCLI 1.1.1.9
-- speech.cpp 0.19.0（Windows x64 Vulkan 版）
-- Haas-ja-v1.0 Q4_K / Kanaria v1.0 Q8_0
+- speech.cpp 0.20.0（Windows x64 Vulkan 版）
+- Haas-ja-v1.5 Q8_0 / Haas-ja-v1.0 Q4_K / Kanaria v1.0 Q8_0
+- Haas keywords による VAD 区間ごとの認識、Kanaria の beam デコード
 
 ---
 
@@ -75,6 +83,9 @@ Amatsukaze
             │    └─ 区間 RMS を目標値まで増幅（ピーク制限つき）
             ├─ speech asr <model> --vad silero-vad --timestamps
             │    → TSV (開始秒 / 終了秒 / テキスト)
+            │  ※ Haas keywords 使用時は VAD 区間ごとに
+            │    speech asr --keywords --format json で認識し、
+            │    パディングなしの VAD 区間時刻を割り当て
             └─ 近接キューをマージし、長い行を自動改行して
                SRT / VTT を --output_dir へ出力
 ```
@@ -104,9 +115,12 @@ Windows の `CreateProcess` は `.bat` / `.cmd` を直接実行できないた�
   - `py` ランチャまたは `python` が PATH にあること
 - [speech.cpp](https://github.com/nyosegawa/speech.cpp/releases/latest)
   - Windows x64 Vulkan 版 (`speech-<版>-windows-x64-vulkan.zip`)
-  - Kanaria v1.0 を使う場合は 0.18.0 以降（0.17.0 で追加、0.18.0 で音声の前後処理が改善。0.19.0 で確認）
+  - **Haas-ja-v1.5 / keywords を使う場合は 0.20.0 以降**
+  - Kanaria v1.0 を使う場合は 0.18.0 以降（beam は 0.19.0 以降で確認）
+  - Haas-ja-v1.0 は 0.19.0 でも動作します
 - ffmpeg.exe
-- Haas-ja-v1.0 モデル（約 0.35–0.66 GB）または Kanaria v1.0 モデル（約 0.28 GB）
+- Haas-ja-v1.5 モデル（Q8_0 約 0.68 GB / Q4_K 約 0.38 GB）、
+  Haas-ja-v1.0、または Kanaria v1.0 モデル（約 0.28 GB）
 - silero-vad モデル（約 1.2 MB）
 
 ### 3-2. ファイルを配置
@@ -144,39 +158,52 @@ PATH 上にあれば自動で見つけます。
 初回だけ実行します。
 
 ```bat
-speech.exe pull haas-ja-v1.0
+speech.exe pull haas-ja-v1.5:q8_0
 speech.exe pull silero-vad
 ```
 
+`haas-whisper.ini` の同梱既定は `model = haas-ja-v1.5:q8_0` です。
+容量を抑えたい場合は次を取得して `model = haas-ja-v1.5:q4_k` に変更します
+（Q8_0 と精度はほぼ同等で、約 0.38 GB）。
+
+```bat
+speech.exe pull haas-ja-v1.5:q4_k
+```
+
+公式ベンチマーク（asr-ja-bench）の CER は Haas-ja-v1.5 が 5.19%（表記ゆれ許容時
+3.10%）で、旧 Haas-ja-v1.0 の 6.13%（3.85%）より改善しています。Q8_0 と Q4_K の
+CER は 5.19% / 5.22% とほぼ同等です。
+
+旧モデルを使う場合は `speech.exe pull haas-ja-v1.0`（または
+`haas-ja-v1.0:q4_k`）を実行し、`model` を該当する名前に変更してください。
 Kanaria v1.0 を使う場合は、Haas の代わりに（または追加で）次を実行します。
 
 ```bat
 speech.exe pull kanaria-v1.0
 ```
 
-容量を抑えたい場合:
+### 3-4. Kanaria v1.0 を使う（beam デコード）
 
-```bat
-speech.exe pull haas-ja-v1.0:q4_k
-```
-
-その場合は `haas-whisper.ini` の `model` を
-`haas-ja-v1.0:q4_k` に変更してください。
-
-### 3-4. Kanaria v1.0 を使う
-
-Kanaria v1.0 は speech.cpp 0.18.0 以降（0.19.0 で確認）で使えます。
-モデルは約 0.28 GB の Q8_0 を既定で取得します。
+Kanaria v1.0 は speech.cpp 0.18.0 以降で使えます。モデルは約 0.28 GB の
+Q8_0 を既定で取得します。
 
 ```ini
 [haas]
 model = kanaria-v1.0
+; 既定は greedy。beam にするとわずかに精度が上がるが遅くなる
+decoding = beam
 ```
 
-または環境変数 `HAAS_BRIDGE_MODEL=kanaria-v1.0` で指定します。
-Haas に戻すときは `model = haas-ja-v1.0` または
-`model = haas-ja-v1.0:q4_k` にします。
+または環境変数 `HAAS_BRIDGE_MODEL=kanaria-v1.0`、
+`HAAS_BRIDGE_DECODING=beam`、コマンドライン `--decoding beam` で指定します。
+`decoding =` が空欄または `auto` のときは speech.cpp の既定（greedy）を使います。
+Haas に戻すときは `model = haas-ja-v1.5:q8_0` にし、`decoding` は空欄にします
+（`decoding` は Kanaria 用のオプションです）。
 
+- Kanaria の公式ベンチマークでは Q8_0 の CER は greedy 6.28% / beam 6.21% で、
+  beam の改善はわずかです。速度を優先するなら既定の greedy のままで構いません。
+  この PC の 10 秒クリップを直接 ASR した条件（Vulkan0 / threads=1）では、
+  beam は約 2.3 秒で、テキストは greedy とほぼ同じでした。
 - `threads = 1` / `priority = idle` / `device = Vulkan0` など、
   CPU を抑える設定は Haas と同じです。
 - Kanaria は句読点付きの日本語を出力します。数字の表記などは Haas と
@@ -188,7 +215,49 @@ Haas に戻すときは `model = haas-ja-v1.0` または
   `speech asr kanaria-v1.0 --decode-on-cpu=false ...` を直接実行して
   比較してから設定を選んでください。
 
-### 3-5. 単体で動作確認
+### 3-5. Haas の keywords（カスタム語彙）を使う
+
+Haas-ja-v1.5 / Haas-ja-v1.0 は、固有名詞や専門用語を `keywords` で
+補正できます（speech.cpp 0.20.0 以降で Haas-ja-v1.5 と併用可能）。
+Kanaria v1.0 は keywords に対応していません。
+
+`keywords` は `表記=読み1,読み2` の形式で、1 行に 1 語を書きます
+（`＝` / `、` / `，` も区切りとして使えます。詳細は speech.cpp の
+[Haas ドキュメント](https://github.com/nyosegawa/speech.cpp/blob/main/docs/models/haas.md) を参照）。
+読みは通常カナで指定します。表記どおりに書ける語は読みを省略できます
+（例: `AIモデル`）。
+
+```ini
+[haas]
+keywords = カナリア=カナリア\n音声認識=オンセイニンシキ
+; keywords_alpha = 2.0   ; 空欄 = 語彙数に応じた既定 (20語まで 2.0)
+; keywords_guard = true  ; 空欄 = true
+```
+
+- INI では改行の代わりに `\n` と書けます。実際の改行で複数行にしたい場合は、
+  続きの行を空白でインデントしてください。
+- 長い語彙は `keywords_file = keywords.txt` に分けられます
+  （UTF-8、1 行 1 語、`#` / `;` で始まる行は無視）。
+  `keywords` と `keywords_file` の内容は結合され、重複は除去されます。
+- `keywords_alpha` は空欄で speech.cpp の既定値（20 語まで 2.0、500 語で
+  1.25）を使います。大きくするほど語彙を優先します。
+- `keywords_guard` は空欄/`true` が既定で、語彙が誤って発動するのを抑えます。
+  無効化する場合は `false` または `--no-keywords-guard` を指定します。
+- コマンドラインからも指定できます:
+  ```bat
+  haas-whisper.exe input.wav --keywords "カナリア=カナリア" --keywords-file keywords.txt
+  ```
+- **時刻について**: speech.cpp は `keywords` と `--timestamps` の併用を
+  拒否します。そのためブリッジは VAD で検出した発話区間ごとに
+  `speech asr --keywords --format json` を実行し、区間の開始・終了時刻を
+  字幕の時刻に使います。区間の前後パディングは認識音声には付けますが、
+  字幕時刻には含めません。そのため通常の `--timestamps` 経路より
+  時刻の粒度は VAD 区間単位（発話単位）になります。
+- 語彙は固有名詞・専門用語向けです。一般的な同音異義語を大量に追加すると
+  誤発動の原因になります。まずは番組で繰り返し誤変換される語だけに
+  絞ってください。
+
+### 3-6. 単体で動作確認
 
 ```bat
 haas-whisper.exe "input.wav" --output_dir "out" -f srt --normalize medium
@@ -197,7 +266,7 @@ haas-whisper.exe "input.wav" --output_dir "out" -f srt --normalize medium
 `out\input.srt` ができれば成功です。
 `input.aac` / `.mp4` / `.ts` なども ffmpeg が読める形式なら直接渡せます。
 
-### 3-6. Amatsukaze の設定
+### 3-7. Amatsukaze の設定
 
 1. **基本設定タブ → Whisper のパス**
    - `...\haas-whisper.exe` を指定
@@ -336,6 +405,9 @@ ffmpeg_priority = below_normal
 | `[process] affinity =` | 空欄のまま（全 CPU）。1 CPU に固定すると、x265 がその CPU を使ったとき speech.cpp が極端に遅くなる |
 | `[process] ffmpeg_priority = below_normal` | ffmpeg の音声変換を Below Normal 優先度にする |
 
+Haas-ja-v1.5:q8_0 は Haas-ja-v1.0:q4_k よりモデルが大きいため、モデル読み込みと
+推論に少し時間がかかりますが、`threads = 1` / `priority` の考え方は同じです。
+
 #### 実測値（この PC: i5-8500 / UHD630 / haas-ja-v1.0:q4_k / Vulkan0）
 
 2 分の音声を ASR したときの CPU 時間と処理時間です。
@@ -439,12 +511,17 @@ max_line_chars = 20
 |---|---|---|
 | `speech` | 空 | `speech.exe` のパス。空なら同じフォルダ→PATH |
 | `ffmpeg` | 空 | `ffmpeg.exe` のパス。空なら同じフォルダ→PATH |
-| `model` | `haas-ja-v1.0` | モデル名または `.gguf` パス。Kanaria は `kanaria-v1.0`（speech.cpp 0.18.0 以降） |
-| `vad` | `silero-vad` | 発話区間検出モデル。`none` で無効 |
+| `model` | `haas-ja-v1.5:q8_0` | モデル名または `.gguf` パス。旧 Haas は `haas-ja-v1.0`、Kanaria は `kanaria-v1.0`（speech.cpp 0.18.0 以降） |
+| `vad` | `silero-vad` | 発話区間検出モデル。`none` で無効（keywords 使用時は全体を1字幕として扱う） |
 | `vad_threshold` | `0.5` | ASR 側 VAD のしきい値（0.0–1.0） |
 | `max_speech_duration` | `10` | VAD の最大発話長[秒] |
 | `device` | 空 | `Vulkan0` / `cpu` / `gpu` など。空は自動 |
 | `threads` | `0` | speech.cpp の CPU スレッド数。0 は自動（CPU を大きく使う）。x264/x265 同時なら 1 |
+| `decoding` | 空 | Kanaria 用: `auto`（空）/ `greedy` / `beam`。Haas では空欄 |
+| `keywords` | 空 | Haas 用のカスタム語彙。1行1語 `表記=読み`。改行は `\n` でも可 |
+| `keywords_file` | 空 | 語彙ファイル（UTF-8、1行1語）。`keywords` と結合 |
+| `keywords_alpha` | 空 | keywords の強さ（0より大きい数）。空は speech.cpp の既定 |
+| `keywords_guard` | 空 | `auto`（空）/ `true` / `false`。空は speech.cpp の既定（true） |
 | `merge` | `true` | 近接キューを結合する |
 | `merge_gap` | `0.30` | 結合する最大間隔[秒] |
 | `merge_max_chars` | `40` | 結合後の最大文字数 |
@@ -499,6 +576,11 @@ max_line_chars = 20
 | `HAAS_BRIDGE_PRIORITY` | speech.cpp の優先度（`inherit` / `normal` / `below_normal` / `idle`） |
 | `HAAS_BRIDGE_AFFINITY` | speech.cpp の CPU（`5` / `0-3` / `0x3F` など） |
 | `HAAS_BRIDGE_FFMPEG_PRIORITY` | ffmpeg の優先度 |
+| `HAAS_BRIDGE_DECODING` | Kanaria のデコード方式（`auto` / `greedy` / `beam`） |
+| `HAAS_BRIDGE_KEYWORDS` | Haas のカスタム語彙（`\n` 区切り可） |
+| `HAAS_BRIDGE_KEYWORDS_FILE` | カスタム語彙ファイルのパス |
+| `HAAS_BRIDGE_KEYWORDS_ALPHA` | keywords の強さ（0より大きい数） |
+| `HAAS_BRIDGE_KEYWORDS_GUARD` | keywords ガード（`auto` / `true` / `false`） |
 | `HAAS_BRIDGE_HIGHPASS` | ハイパス周波数[Hz] |
 | `HAAS_BRIDGE_NO_MERGE` | `1` でキュー結合を無効化 |
 | `HAAS_BRIDGE_WRAP` | `0` で字幕の自動改行を無効化 |
@@ -545,9 +627,12 @@ haas-whisper.exe "input.aac" --output_dir "out" -f srt --normalize medium
 - 音声に発話が含まれているか確認
 - `speech asr` を単体で実行して TSV が出るか確認
    ```bat
-   speech.exe asr haas-ja-v1.0 --vad silero-vad --timestamps input.wav
+   speech.exe asr haas-ja-v1.5:q8_0 --vad silero-vad --timestamps input.wav
    ```
-   Kanaria の場合は `haas-ja-v1.0` を `kanaria-v1.0` に置き換えます。
+   Kanaria の場合は `haas-ja-v1.5:q8_0` を `kanaria-v1.0` に置き換えます。
+- Haas-ja-v1.5 / keywords でエラーになる場合は speech.cpp が 0.20.0 以降か
+  確認してください（`speech.exe --version`）。古い場合は
+  `speech.exe pull haas-ja-v1.5:q8_0` と speech.cpp の更新が必要です。
 - Amatsukaze は 0 バイトの SRT を削除します。発話なしの場合は正常です
 
 ### 小さい発話がまだ抜ける
@@ -576,8 +661,13 @@ Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CP
 ## 8. 既知の制限
 
 - **日本語専用**です。Haas-ja / Kanaria はどちらも日本語モデルです。
-- Haas の固有名詞辞書（`--keywords`）や Kanaria の hotwords は使いません。
-  speech.cpp の仕様上、`--keywords` と `--timestamps` は併用できません。
+- Haas の `keywords` は使えますが、speech.cpp の仕様上 `--timestamps` と
+  併用できません。そのため keywords 使用時の字幕時刻は VAD 区間単位になり、
+  通常の `--timestamps` 経路より粒度が粗くなります（音声は区間前後を
+  パディングして認識しますが、字幕時刻にはパディングを含めません）。
+- Kanaria v1.0 は `keywords` / hotwords に対応していません。
+- `decoding` は Kanaria 用です。Haas では空欄のままにしてください。
+- Haas-ja-v1.5 と speech.cpp の keywords には speech.cpp 0.20.0 以降が必要です。
 - 出力は SRT / VTT / TXT です。ASS や JSON は書きません。
 - Amatsukaze の「Whisper モデル」選択は無視されます。
   モデルは `haas-whisper.ini` の `[haas] model` で指定してください。
@@ -587,10 +677,11 @@ Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CP
   一緒に大きくなります。通常は `medium` / `strong` を推奨します。
 - AmatsukazeCLI 1.1.1.9 + speech.cpp 0.11.3 + Haas-ja-v1.0 Q4_K で、
   実際の Amatsukaze 処理経路（Whisper 起動 → SRT/VTT 出力 → MKV mux）を
-  確認済みです。speech.cpp 0.19.0 では、Haas-ja-v1.0 Q4_K と
-  Kanaria v1.0 Q8_0 の SRT/VTT 出力（無音時の空出力を含む）を
-  ブリッジ経由で確認しました。ただし、すべての Amatsukaze バージョン・
-  プロファイルでの動作を保証するものではありません。
+  確認済みです。speech.cpp 0.20.0 では、Haas-ja-v1.5 Q8_0（通常経路と
+  keywords 経路）、Haas-ja-v1.0 Q4_K、Kanaria v1.0 Q8_0（greedy / beam）の
+  SRT/VTT 出力（無音時の空出力を含む）をブリッジ経由で確認しました。
+  ただし、すべての Amatsukaze バージョン・プロファイルでの動作を
+  保証するものではありません。
 
 ---
 
@@ -603,8 +694,9 @@ python -m unittest discover -s tests -v
 ```
 
 外部の `speech.exe` / `ffmpeg.exe` を使わない純粋ロジックのテストです。
-合成音声に対して、小さい区間だけが持ち上がり、大きい区間が変わらないことを
-確認します。
+合成音声に対して、小さい区間だけが持ち上がり、大きい区間が変わらないこと、
+Kanaria の `decoding` 指定、Haas の `keywords` / `keywords_file` の設定、
+VAD 区間の切り出しと JSON 認識結果からの字幕時刻割り当てなどを確認します。
 
 ### ランチャの再ビルド
 
@@ -634,6 +726,6 @@ Windows 同梱の `csc.exe`（.NET Framework 4.x）で
 このブリッジ（Python スクリプト、ランチャ、設定ファイル、テスト）は
 **MIT ライセンス**で公開します。詳細は [LICENSE](LICENSE) を参照してください。
 
-speech.cpp、Haas-ja-v1.0、Kanaria v1.0（Apache-2.0）、Silero VAD、ffmpeg、
-Amatsukaze はそれぞれの配布元のライセンスに従ってください。
+speech.cpp、Haas-ja-v1.5 / Haas-ja-v1.0、Kanaria v1.0（Apache-2.0）、
+Silero VAD、ffmpeg、Amatsukaze はそれぞれの配布元のライセンスに従ってください。
 本リポジトリには、これらのバイナリやモデルファイルは含まれません。

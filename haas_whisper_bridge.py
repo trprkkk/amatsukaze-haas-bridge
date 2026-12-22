@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 haas-whisper-bridge: faster-whisper-xxl 互換のコマンドラインを装い、
-内部で speech.cpp の Haas-ja-v1.0 を使って日本語字幕を生成するブリッジ。
+内部で speech.cpp の Haas-ja-v1.5 / Kanaria v1.0 を使って日本語字幕を生成するブリッジ。
 
 Amatsukaze (rigaya 改造版) の「Whisper のパス」には、このスクリプトではなく
 同じフォルダにある haas-whisper.exe を指定する。
@@ -19,8 +19,10 @@ Amatsukaze からの呼び出し例:
        - 区間ごとの RMS を目標値まで持ち上げる (ピーク制限つき)
        - 区間外の無音・暗騒音は増幅しない
      これにより「Haas で極端に小さい発話が丸ごと抜ける」のを防ぐ。
-  3. speech asr haas-ja-v1.0 --vad silero-vad --timestamps で TSV 取得
+  3. speech asr <model> --vad silero-vad --timestamps で TSV 取得
      (TSV形式: ファイル名 \t 開始秒 \t 終了秒 \t テキスト)
+     keywords 使用時は --timestamps が使えないため、VAD 区間ごとに
+     speech asr --format json で認識し、区間時刻を割り当てる
   4. 近接キューを軽くマージして SRT / VTT を --output_dir に書き出す
      (長い字幕は読みやすい位置で自動改行する)
   5. 成功時は終了コード 0 (Amatsukaze は終了コードを厳密にチェックする)
@@ -29,6 +31,9 @@ Amatsukaze からの呼び出し例:
   HAAS_BRIDGE_NORMALIZE=off|weak|medium|strong|max
   HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG, HAAS_BRIDGE_MODEL,
   HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG, HAAS_BRIDGE_VAD_THRESHOLD,
+  HAAS_BRIDGE_DECODING=greedy|beam, HAAS_BRIDGE_KEYWORDS,
+  HAAS_BRIDGE_KEYWORDS_FILE, HAAS_BRIDGE_KEYWORDS_ALPHA,
+  HAAS_BRIDGE_KEYWORDS_GUARD,
   HAAS_BRIDGE_WRAP, HAAS_BRIDGE_MAX_LINE_CHARS,
   HAAS_BRIDGE_CONFIG, HAAS_BRIDGE_KEEP_TEMP
 """
@@ -37,6 +42,7 @@ from __future__ import annotations
 
 import configparser
 import ctypes
+import json
 import math
 import os
 import shutil
@@ -51,7 +57,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 APP_NAME = "haas-whisper-bridge"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 # Amatsukaze と同じく、子プロセスのコンソールを出さない
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -90,6 +96,11 @@ LEVEL_ALIASES = {
 }
 
 KNOWN_FORMATS = {"srt", "vtt", "txt"}
+
+# keywords 経路で speech asr に渡す区間 WAV のバッチ上限。
+# Windows のコマンドライン長 (約 32767 文字) を超えないように分割する。
+KEYWORD_BATCH_MAX_FILES = 200
+KEYWORD_BATCH_MAX_CHARS = 24000
 
 AUDIO_VIDEO_EXTS = {
     ".wav", ".aac", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wma",
@@ -191,6 +202,77 @@ def normalize_priority(value: Optional[str], default: str = "inherit") -> str:
         return PRIORITY_ALIASES[key]
     raise BridgeError(
         "優先度が不正です: %r (inherit / normal / below_normal / idle)" % value)
+
+
+def normalize_decoding(value: Optional[str]) -> str:
+    """Kanaria のデコード方式。空/auto は speech.cpp の既定 (greedy)。"""
+    v = (value or "").strip().strip("\"'").lower()
+    if v in ("", "auto", "default", "自動", "既定"):
+        return ""
+    if v in ("greedy", "beam"):
+        return v
+    raise BridgeError("decoding が不正です: %r (auto / greedy / beam)" % value)
+
+
+def parse_optional_bool(value: Optional[str]) -> Optional[bool]:
+    """auto/空欄 -> None (speech.cpp の既定に任せる)、true/false -> bool。"""
+    if value is None:
+        return None
+    v = value.strip().strip("\"'").lower()
+    if v in ("", "auto", "default", "自動", "既定"):
+        return None
+    if v in ("1", "true", "yes", "on", "y", "有効", "はい"):
+        return True
+    if v in ("0", "false", "no", "off", "n", "無効", "いいえ"):
+        return False
+    raise BridgeError("真偽値が不正です: %r (auto / true / false)" % value)
+
+
+def _parse_float_arg(value: str, option: str) -> float:
+    try:
+        return float(value)
+    except ValueError:
+        raise BridgeError("%s が数値ではありません: %r" % (option, value))
+
+
+def split_keyword_text(value: Optional[str]) -> List[str]:
+    """カスタム語彙を1行1語のリストにする。
+
+    INI/環境変数では改行の代わりに ``\\n`` と書ける。
+    空行と # / ; で始まるコメント行は無視する。
+    """
+    if not value:
+        return []
+    text = (value.replace("\\r\\n", "\n")
+                 .replace("\\n", "\n")
+                 .replace("\\r", "\n"))
+    out: List[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        out.append(line)
+    return out
+
+
+def dedupe_keywords(keywords: List[str]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for keyword in keywords:
+        k = keyword.strip()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        out.append(k)
+    return out
+
+
+def read_keywords_file(path: str) -> List[str]:
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return split_keyword_text(f.read())
+    except OSError as e:
+        raise BridgeError("keywords_file を読めません: %s (%s)" % (path, e))
 
 
 def parse_affinity(value: Optional[str]) -> int:
@@ -417,12 +499,17 @@ def active_rms_db(fragment: bytes, sample_rate: int) -> float:
 class Config:
     speech: Optional[str] = None
     ffmpeg: Optional[str] = None
-    model: str = "haas-ja-v1.0"
+    model: str = "haas-ja-v1.5:q8_0"
     vad_model: str = "silero-vad"
     max_speech_duration: float = 10.0
     vad_threshold: float = 0.5
     device: str = ""
     threads: int = 0
+    decoding: str = ""                    # Kanaria: "" (既定) / greedy / beam
+    keywords: List[str] = field(default_factory=list)  # Haas: カスタム語彙
+    keywords_file: Optional[str] = None
+    keywords_alpha: Optional[float] = None
+    keywords_guard: Optional[bool] = None
     process_priority: str = "inherit"
     process_affinity: int = 0
     process_affinity_spec: str = ""
@@ -460,6 +547,11 @@ class CliOptions:
     priority: Optional[str] = None
     affinity: Optional[str] = None
     ffmpeg_priority: Optional[str] = None
+    decoding: Optional[str] = None
+    keywords: List[str] = field(default_factory=list)
+    keywords_file: Optional[str] = None
+    keywords_alpha: Optional[float] = None
+    keywords_guard: Optional[str] = None
     wrap: Optional[bool] = None
     wrap_max_chars: Optional[int] = None
     show_help: bool = False
@@ -521,6 +613,43 @@ def parse_args(argv: List[str]) -> CliOptions:
                 cli.ffmpeg_priority = argv[i]
         elif a.startswith("--ffmpeg-priority=") or a.startswith("--ffmpeg_priority="):
             cli.ffmpeg_priority = a.split("=", 1)[1]
+        elif a == "--decoding":
+            i += 1
+            if i < len(argv):
+                cli.decoding = argv[i]
+        elif a.startswith("--decoding="):
+            cli.decoding = a.split("=", 1)[1]
+        elif a in ("--keywords", "--keyword"):
+            i += 1
+            if i < len(argv):
+                cli.keywords.append(argv[i])
+        elif a.startswith("--keywords="):
+            cli.keywords.append(a.split("=", 1)[1])
+        elif a in ("--keywords-file", "--keywords_file"):
+            i += 1
+            if i < len(argv):
+                cli.keywords_file = argv[i]
+        elif a.startswith("--keywords-file=") or a.startswith("--keywords_file="):
+            cli.keywords_file = a.split("=", 1)[1]
+        elif a in ("--keywords-alpha", "--keywords_alpha"):
+            i += 1
+            if i < len(argv):
+                cli.keywords_alpha = _parse_float_arg(argv[i], a)
+        elif a.startswith("--keywords-alpha=") or a.startswith("--keywords_alpha="):
+            cli.keywords_alpha = _parse_float_arg(
+                a.split("=", 1)[1], "--keywords-alpha")
+        elif a in ("--no-keywords-guard", "--no-keywords_guard"):
+            cli.keywords_guard = "false"
+        elif a in ("--keywords-guard", "--keywords_guard"):
+            if i + 1 < len(argv) and argv[i + 1].strip().lower() in (
+                    "auto", "default", "true", "false", "1", "0",
+                    "yes", "no", "on", "off"):
+                i += 1
+                cli.keywords_guard = argv[i]
+            else:
+                cli.keywords_guard = "true"
+        elif a.startswith("--keywords-guard=") or a.startswith("--keywords_guard="):
+            cli.keywords_guard = a.split("=", 1)[1]
         elif a in ("--no-wrap", "--no-wrap-lines"):
             cli.wrap = False
         elif a == "--wrap":
@@ -611,6 +740,17 @@ def _cp_int(cp: configparser.ConfigParser, section: str, key: str,
         raise BridgeError("%s.%s が整数ではありません: %r" % (section, key, value))
 
 
+def _cp_optional_float(cp: configparser.ConfigParser, section: str,
+                       key: str) -> Optional[float]:
+    value = _cp_get(cp, section, key)
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        raise BridgeError("%s.%s が数値ではありません: %r" % (section, key, value))
+
+
 def load_config(cli: CliOptions) -> Config:
     cfg = Config()
     path = clean_path(cli.config) or clean_path(os.environ.get("HAAS_BRIDGE_CONFIG"))
@@ -633,6 +773,13 @@ def load_config(cli: CliOptions) -> Config:
         cfg.vad_threshold = _cp_float(cp, "haas", "vad_threshold", cfg.vad_threshold)
         cfg.device = _cp_get(cp, "haas", "device", cfg.device) or ""
         cfg.threads = _cp_int(cp, "haas", "threads", cfg.threads)
+        cfg.decoding = normalize_decoding(
+            _cp_get(cp, "haas", "decoding", cfg.decoding))
+        cfg.keywords = split_keyword_text(_cp_get(cp, "haas", "keywords"))
+        cfg.keywords_file = clean_path(_cp_get(cp, "haas", "keywords_file"))
+        cfg.keywords_alpha = _cp_optional_float(cp, "haas", "keywords_alpha")
+        cfg.keywords_guard = parse_optional_bool(
+            _cp_get(cp, "haas", "keywords_guard"))
         cfg.merge = parse_bool(_cp_get(cp, "haas", "merge"), cfg.merge)
         cfg.merge_gap = _cp_float(cp, "haas", "merge_gap", cfg.merge_gap)
         cfg.merge_max_chars = _cp_int(cp, "haas", "merge_max_chars", cfg.merge_max_chars)
@@ -714,6 +861,19 @@ def load_config(cli: CliOptions) -> Config:
         cfg.process_affinity = parse_affinity(cfg.process_affinity_spec)
     if env.get("HAAS_BRIDGE_FFMPEG_PRIORITY") is not None:
         cfg.ffmpeg_priority = normalize_priority(env["HAAS_BRIDGE_FFMPEG_PRIORITY"])
+    if env.get("HAAS_BRIDGE_DECODING") is not None:
+        cfg.decoding = normalize_decoding(env["HAAS_BRIDGE_DECODING"])
+    if env.get("HAAS_BRIDGE_KEYWORDS") is not None:
+        cfg.keywords = split_keyword_text(env["HAAS_BRIDGE_KEYWORDS"])
+    if env.get("HAAS_BRIDGE_KEYWORDS_FILE") is not None:
+        cfg.keywords_file = clean_path(env["HAAS_BRIDGE_KEYWORDS_FILE"])
+    if env.get("HAAS_BRIDGE_KEYWORDS_ALPHA"):
+        try:
+            cfg.keywords_alpha = float(env["HAAS_BRIDGE_KEYWORDS_ALPHA"])
+        except ValueError:
+            warn("HAAS_BRIDGE_KEYWORDS_ALPHA が数値ではありません")
+    if env.get("HAAS_BRIDGE_KEYWORDS_GUARD") is not None:
+        cfg.keywords_guard = parse_optional_bool(env["HAAS_BRIDGE_KEYWORDS_GUARD"])
     if env.get("HAAS_BRIDGE_NO_MERGE") == "1":
         cfg.merge = False
     if env.get("HAAS_BRIDGE_WRAP") is not None:
@@ -741,6 +901,19 @@ def load_config(cli: CliOptions) -> Config:
         cfg.process_affinity = parse_affinity(cli.affinity)
     if cli.ffmpeg_priority is not None:
         cfg.ffmpeg_priority = normalize_priority(cli.ffmpeg_priority)
+    if cli.decoding is not None:
+        cfg.decoding = normalize_decoding(cli.decoding)
+    if cli.keywords:
+        parsed_keywords: List[str] = []
+        for item in cli.keywords:
+            parsed_keywords.extend(split_keyword_text(item))
+        cfg.keywords = parsed_keywords
+    if cli.keywords_file is not None:
+        cfg.keywords_file = clean_path(cli.keywords_file)
+    if cli.keywords_alpha is not None:
+        cfg.keywords_alpha = cli.keywords_alpha
+    if cli.keywords_guard is not None:
+        cfg.keywords_guard = parse_optional_bool(cli.keywords_guard)
     if cli.formats:
         cfg.formats = cli.formats
     if cli.wrap is not None:
@@ -769,10 +942,23 @@ def load_config(cli: CliOptions) -> Config:
         cfg.merge_max_chars = 1
     if cfg.wrap_max_chars < 1:
         raise BridgeError("max_line_chars は 1 以上にしてください")
+    if cfg.keywords_alpha is not None and (
+            not math.isfinite(cfg.keywords_alpha) or cfg.keywords_alpha <= 0):
+        raise BridgeError("keywords_alpha は 0 より大きい有限の数にしてください")
 
     tool_base = os.path.dirname(cfg.config_path) if cfg.config_path else base_dir()
     cfg.speech = resolve_tool_path(cfg.speech, tool_base)
     cfg.ffmpeg = resolve_tool_path(cfg.ffmpeg, tool_base)
+
+    if cfg.keywords_file:
+        path = cfg.keywords_file
+        if not os.path.isabs(path):
+            path = os.path.join(tool_base, path)
+        if not os.path.isfile(path):
+            raise BridgeError("keywords_file が見つかりません: %s" % path)
+        cfg.keywords_file = os.path.abspath(path)
+        cfg.keywords.extend(read_keywords_file(cfg.keywords_file))
+    cfg.keywords = dedupe_keywords(cfg.keywords)
 
     return cfg
 
@@ -1129,6 +1315,27 @@ def normalize_wav(wav_path: str, speech: str, cfg: Config) -> None:
 # 文字起こし
 # ---------------------------------------------------------------------------
 
+def wav_duration(wav_path: str) -> float:
+    try:
+        with wave.open(wav_path, "rb") as w:
+            return w.getnframes() / float(w.getframerate())
+    except Exception:
+        return 0.0
+
+
+def _log_loaded_stderr(stderr: Optional[str]) -> None:
+    # speech.cpp は「Loaded ... on Vulkan0 / CPU」を stderr に出す。
+    # 成功時にも実行デバイスが分かるよう、その行だけログへ流す。
+    for line in (stderr or "").splitlines():
+        if "Loaded " in line:
+            log(line.strip())
+            break
+
+
+def keywords_enabled(cfg: Config) -> bool:
+    return bool(cfg.keywords)
+
+
 def run_asr(wav_path: str, speech: str, cfg: Config) -> Tuple[str, float]:
     cmd = [speech, "asr", cfg.model]
     if vad_enabled(cfg):
@@ -1137,6 +1344,8 @@ def run_asr(wav_path: str, speech: str, cfg: Config) -> Tuple[str, float]:
             "--threshold", fmt_num(cfg.vad_threshold),
             "--max-speech-duration-s", fmt_num(cfg.max_speech_duration),
         ]
+    if cfg.decoding:
+        cmd += ["--decoding", cfg.decoding]
     if cfg.device:
         cmd += ["--device", cfg.device]
     if cfg.threads > 0:
@@ -1148,20 +1357,160 @@ def run_asr(wav_path: str, speech: str, cfg: Config) -> Tuple[str, float]:
         warn("speech がモデル上限に達しました (exit 3)。出力できた範囲を使います")
     elif r.returncode != 0:
         raise BridgeError("speech asr に失敗しました:\n%s" % tail(r.stderr))
+    _log_loaded_stderr(r.stderr)
+    return r.stdout, wav_duration(wav_path)
 
-    # speech.cpp は「Loaded ... on Vulkan0 / CPU」を stderr に出す。
-    # 成功時にも実行デバイスが分かるよう、その行だけログへ流す。
-    for line in (r.stderr or "").splitlines():
-        if "Loaded " in line:
-            log(line.strip())
-            break
 
-    try:
-        with wave.open(wav_path, "rb") as w:
-            duration = w.getnframes() / float(w.getframerate())
-    except Exception:
-        duration = 0.0
-    return r.stdout, duration
+def parse_asr_json_lines(stdout: str) -> List[dict]:
+    entries: List[dict] = []
+    for raw in (stdout or "").splitlines():
+        line = raw.strip("\ufeff\r\n")
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            entries.append(obj)
+    return entries
+
+
+def detect_speech_regions(wav_path: str, speech: str,
+                          cfg: Config) -> List[Tuple[float, float]]:
+    """keywords 用に発話区間だけを検出する (パディングなしの時刻)。
+
+    speech asr --vad と同じ検出設定を使う。ただし字幕の時刻に前後 300ms の
+    パディングが入らないよう、ここでは --speech-pad-ms 0 で区間だけを取り、
+    実際に ASR へ渡す区間 WAV を作るときだけパディングを付ける。
+    """
+    cmd = [
+        speech, "vad", cfg.vad_model,
+        "--threshold", fmt_num(cfg.vad_threshold),
+        "--min-speech-duration-ms", "250",
+        "--min-silence-duration-ms", "500",
+        "--speech-pad-ms", "0",
+        "--max-speech-duration-s", fmt_num(cfg.max_speech_duration),
+        "--device", "cpu",
+        "--threads", "1",
+        "--format", "text",
+        wav_path,
+    ]
+    r = run_process(cmd, cfg=cfg)
+    if r.returncode not in (0, 3):
+        raise BridgeError("speech vad に失敗しました:\n%s" % tail(r.stderr))
+    return parse_vad_stdout(r.stdout)
+
+
+def split_wav_regions(wav_path: str, regions: List[Tuple[float, float]],
+                      split_dir: str,
+                      pad_ms: int = 300) -> Tuple[List[Tuple[float, float]], List[str]]:
+    """VAD 区間を前後パディング付きの WAV に切り出す。
+
+    字幕の時刻には元の region (パディングなし) をそのまま使う。
+    """
+    os.makedirs(split_dir, exist_ok=True)
+    _params, sr, nframes, data = read_wav(wav_path)
+    pad_frames = int(round(max(0, pad_ms) * sr / 1000.0))
+    width = max(4, len(str(max(1, len(regions)))))
+    kept: List[Tuple[float, float]] = []
+    files: List[str] = []
+    for start, end in regions:
+        s = max(0, int(round(start * sr)) - pad_frames)
+        e = min(nframes, int(round(end * sr)) + pad_frames)
+        if e <= s:
+            continue
+        path = os.path.join(split_dir, "region-%0*d.wav" % (width, len(files) + 1))
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(bytes(data[s * 2:e * 2]))
+        kept.append((start, end))
+        files.append(path)
+    return kept, files
+
+
+def run_vad_split(wav_path: str, speech: str, cfg: Config,
+                  split_dir: str) -> Tuple[List[Tuple[float, float]], List[str]]:
+    """keywords 用の発話区間と、その区間を切り出した WAV を返す。"""
+    regions = detect_speech_regions(wav_path, speech, cfg)
+    if not regions:
+        return [], []
+    return split_wav_regions(wav_path, regions, split_dir, pad_ms=300)
+
+
+def run_asr_with_keywords(wav_path: str, speech: str, cfg: Config
+                          ) -> List[Tuple[float, float, str]]:
+    """keywords 使用時は --timestamps が使えないため、VAD 区間ごとに認識する。
+
+    speech vad で検出した区間を前後パディング付きで切り出し、
+    speech asr --format json でまとめて認識する。字幕の開始・終了時刻には
+    パディングを含まない VAD 区間の時刻を使う。区間が多い場合は
+    コマンドライン長を抑えるため複数回に分けて実行する。
+    """
+    duration = wav_duration(wav_path)
+    if vad_enabled(cfg):
+        split_dir = os.path.join(
+            os.path.dirname(os.path.abspath(wav_path)), "regions")
+        os.makedirs(split_dir, exist_ok=True)
+        regions, files = run_vad_split(wav_path, speech, cfg, split_dir)
+    else:
+        regions = [(0.0, duration if duration > 0 else 0.1)]
+        files = [wav_path]
+    if not files:
+        return []
+
+    base_cmd = [speech, "asr", cfg.model, "--keywords", "\n".join(cfg.keywords)]
+    if cfg.keywords_alpha is not None:
+        base_cmd += ["--keywords-alpha", fmt_num(cfg.keywords_alpha)]
+    if cfg.keywords_guard is not None:
+        base_cmd += ["--keywords-guard=" + ("true" if cfg.keywords_guard else "false")]
+    if cfg.decoding:
+        base_cmd += ["--decoding", cfg.decoding]
+    if cfg.device:
+        base_cmd += ["--device", cfg.device]
+    if cfg.threads > 0:
+        base_cmd += ["--threads", str(cfg.threads)]
+    base_cmd += ["--format", "json"]
+
+    cues: List[Tuple[float, float, str]] = []
+    pos = 0
+    base_len = sum(len(x) + 1 for x in base_cmd)
+    while pos < len(files):
+        batch_start = pos
+        batch: List[str] = []
+        cmd_len = base_len
+        while pos < len(files) and len(batch) < KEYWORD_BATCH_MAX_FILES:
+            path = files[pos]
+            add = len(path) + 3  # 引用符と空白
+            if batch and cmd_len + add > KEYWORD_BATCH_MAX_CHARS:
+                break
+            batch.append(path)
+            cmd_len += add
+            pos += 1
+
+        r = run_process(base_cmd + batch, cfg=cfg)
+        if r.returncode == 3:
+            warn("speech がモデル上限に達しました (exit 3)。出力できた範囲を使います")
+        elif r.returncode != 0:
+            raise BridgeError(
+                "speech asr (keywords) に失敗しました:\n%s" % tail(r.stderr))
+        _log_loaded_stderr(r.stderr)
+
+        entries = parse_asr_json_lines(r.stdout)
+        if len(entries) != len(batch):
+            warn("speech asr の JSON 行数がファイル数と一致しません (%d != %d)"
+                 % (len(entries), len(batch)))
+        for offset, entry in enumerate(entries[:len(batch)]):
+            text = str(entry.get("text") or "").strip()
+            if not text:
+                continue
+            start, end = regions[batch_start + offset]
+            if end <= start:
+                end = start + 0.1
+            cues.append((max(0.0, start), end, text))
+    return cues
 
 
 def parse_asr_stdout(stdout: str, duration: float) -> List[Tuple[float, float, str]]:
@@ -1417,11 +1766,17 @@ def process_file(input_path: str, output_dir: Optional[str], formats: List[str],
             log("normalize: %s" % cfg.normalize)
             normalize_wav(wav_path, speech, cfg)
 
-        log("asr: model=%s vad=%s device=%s threads=%s"
+        log("asr: model=%s vad=%s device=%s threads=%s%s"
             % (cfg.model, cfg.vad_model or "none", cfg.device or "auto",
-               cfg.threads or "auto"))
-        stdout, duration = run_asr(wav_path, speech, cfg)
-        cues = merge_cues(parse_asr_stdout(stdout, duration), cfg)
+               cfg.threads or "auto",
+               (" decoding=" + cfg.decoding) if cfg.decoding else ""))
+        if keywords_enabled(cfg):
+            log("keywords: %d entries (VAD regions without timestamps)"
+                % len(cfg.keywords))
+            cues = merge_cues(run_asr_with_keywords(wav_path, speech, cfg), cfg)
+        else:
+            stdout, duration = run_asr(wav_path, speech, cfg)
+            cues = merge_cues(parse_asr_stdout(stdout, duration), cfg)
 
         if not cues:
             warn("no speech recognized in %s" % input_path)
@@ -1467,6 +1822,11 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
   --priority LEVEL       speech.cpp の優先度: inherit / normal / below_normal / idle
   --affinity CPUS        speech.cpp の CPU (例: 5, 0-3, 0,2,4, 0x3F)
   --ffmpeg-priority L    ffmpeg の優先度 (inherit / normal / below_normal / idle)
+  --decoding MODE        Kanaria のデコード方式: auto / greedy / beam (既定: auto)
+  --keywords TEXT        Haas のカスタム語彙 (1行1語, 例: "単語=読み")
+  --keywords-file FILE   カスタム語彙ファイル (UTF-8, 1行1語, keywords と結合)
+  --keywords-alpha N     keywords の強さ (0より大きい数)
+  --no-keywords-guard    keywords のガードを無効化
   --wrap-chars N         字幕1行の最大文字数 (全角換算, 既定: 20)
   --no-wrap              字幕の自動改行を無効化 (従来と同じ1行)
   --config FILE          設定ファイル (既定: haas-whisper.ini)
@@ -1484,8 +1844,14 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
   HAAS_BRIDGE_NORMALIZE, HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG,
   HAAS_BRIDGE_MODEL, HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG,
   HAAS_BRIDGE_VAD_THRESHOLD, HAAS_BRIDGE_THREADS, HAAS_BRIDGE_PRIORITY,
-  HAAS_BRIDGE_AFFINITY, HAAS_BRIDGE_FFMPEG_PRIORITY, HAAS_BRIDGE_CONFIG,
-  HAAS_BRIDGE_WRAP, HAAS_BRIDGE_MAX_LINE_CHARS
+  HAAS_BRIDGE_AFFINITY, HAAS_BRIDGE_FFMPEG_PRIORITY,
+  HAAS_BRIDGE_DECODING, HAAS_BRIDGE_KEYWORDS, HAAS_BRIDGE_KEYWORDS_FILE,
+  HAAS_BRIDGE_KEYWORDS_ALPHA, HAAS_BRIDGE_KEYWORDS_GUARD,
+  HAAS_BRIDGE_CONFIG, HAAS_BRIDGE_WRAP, HAAS_BRIDGE_MAX_LINE_CHARS
+
+Haas の keywords は speech.cpp の仕様で --timestamps と併用できません。
+ブリッジは VAD 区間ごとに認識して区間の開始・終了時刻を字幕に使います。
+Kanaria は keywords に対応していません。
 """ % {"name": APP_NAME, "ver": APP_VERSION})
 
 
@@ -1523,6 +1889,10 @@ def main(argv: List[str]) -> int:
         log("process: priority=%s affinity=%s ffmpeg_priority=%s threads=%s"
             % (cfg.process_priority, format_affinity(cfg.process_affinity),
                cfg.ffmpeg_priority, cfg.threads or "auto"))
+        if cfg.decoding:
+            log("decoding: %s" % cfg.decoding)
+        if cfg.keywords:
+            log("keywords: %d entries" % len(cfg.keywords))
         if cfg.wrap:
             log("wrap: on max_line_chars=%d" % cfg.wrap_max_chars)
         else:

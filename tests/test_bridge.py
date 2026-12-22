@@ -103,6 +103,39 @@ class TestArguments(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError):
             bridge.normalize_level_name("loud")
 
+    def test_decoding_and_keywords_options(self):
+        cli = bridge.parse_args([
+            "in.wav", "--decoding", "beam",
+            "--keywords", "カナリア=カナリア",
+            "--keyword", "音声認識=オンセイニンシキ",
+            "--keywords-file", "terms.txt",
+            "--keywords-alpha", "1.5",
+            "--no-keywords-guard",
+        ])
+        self.assertEqual(cli.inputs, ["in.wav"])
+        self.assertEqual(cli.decoding, "beam")
+        self.assertEqual(cli.keywords, [
+            "カナリア=カナリア", "音声認識=オンセイニンシキ"])
+        self.assertEqual(cli.keywords_file, "terms.txt")
+        self.assertAlmostEqual(cli.keywords_alpha, 1.5)
+        self.assertEqual(cli.keywords_guard, "false")
+
+        cli = bridge.parse_args([
+            "in.wav", "--decoding=auto", "--keywords=語=ゴ",
+            "--keywords-guard=false", "--keywords-alpha=2",
+        ])
+        self.assertEqual(cli.decoding, "auto")
+        self.assertEqual(cli.keywords, ["語=ゴ"])
+        self.assertEqual(cli.keywords_guard, "false")
+        self.assertAlmostEqual(cli.keywords_alpha, 2.0)
+
+        self.assertEqual(bridge.normalize_decoding(""), "")
+        self.assertEqual(bridge.normalize_decoding("auto"), "")
+        self.assertEqual(bridge.normalize_decoding(" greedy "), "greedy")
+        self.assertEqual(bridge.normalize_decoding("BEAM"), "beam")
+        with self.assertRaises(bridge.BridgeError):
+            bridge.normalize_decoding("nucleus")
+
 
 class TestConfig(unittest.TestCase):
     def _clean_env(self):
@@ -190,6 +223,91 @@ ffmpeg_priority = below_normal
             self.assertEqual(cfg.process_priority, "below_normal")
             self.assertEqual(cfg.process_affinity, 1)
             self.assertEqual(cfg.ffmpeg_priority, "idle")
+
+    def test_decoding_and_keywords_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "haas-whisper.ini")
+            vocab = os.path.join(td, "terms.txt")
+            with open(vocab, "w", encoding="utf-8-sig") as f:
+                f.write("# comment\n"
+                        "カナリア=カナリア\n"
+                        "\n"
+                        "; another comment\n"
+                        "音声認識=オンセイニンシキ,オンセイニンシキ\n"
+                        "カナリア=カナリア\n")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("""[haas]
+model = haas-ja-v1.5:q8_0
+decoding = beam
+keywords = テスト=テスト\\n語=ゴ
+keywords_file = terms.txt
+keywords_alpha = 1.25
+keywords_guard = false
+""")
+            cli = bridge.CliOptions(config=path)
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(cli)
+            self.assertEqual(cfg.model, "haas-ja-v1.5:q8_0")
+            self.assertEqual(cfg.decoding, "beam")
+            self.assertEqual(cfg.keywords, [
+                "テスト=テスト", "語=ゴ", "カナリア=カナリア",
+                "音声認識=オンセイニンシキ,オンセイニンシキ"])
+            self.assertTrue(os.path.isabs(cfg.keywords_file))
+            self.assertAlmostEqual(cfg.keywords_alpha, 1.25)
+            self.assertIs(cfg.keywords_guard, False)
+
+            # 環境変数が ini より優先 (keywords は置換、file は空で無効化)
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                os.environ["HAAS_BRIDGE_DECODING"] = "greedy"
+                os.environ["HAAS_BRIDGE_KEYWORDS"] = "A=B\\nC=D"
+                os.environ["HAAS_BRIDGE_KEYWORDS_FILE"] = ""
+                os.environ["HAAS_BRIDGE_KEYWORDS_GUARD"] = "auto"
+                cfg = bridge.load_config(cli)
+            self.assertEqual(cfg.decoding, "greedy")
+            self.assertEqual(cfg.keywords, ["A=B", "C=D"])
+            self.assertIsNone(cfg.keywords_file)
+            self.assertIsNone(cfg.keywords_guard)
+
+            # コマンドラインが最優先
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                os.environ["HAAS_BRIDGE_DECODING"] = "greedy"
+                cfg = bridge.load_config(bridge.CliOptions(
+                    config=path, decoding="auto",
+                    keywords=["CLI=シーエルアイ\\n追加=ツイカ"],
+                    keywords_file="", keywords_alpha=2.0,
+                    keywords_guard="true"))
+            self.assertEqual(cfg.decoding, "")
+            self.assertEqual(cfg.keywords, ["CLI=シーエルアイ", "追加=ツイカ"])
+            self.assertIsNone(cfg.keywords_file)
+            self.assertAlmostEqual(cfg.keywords_alpha, 2.0)
+            self.assertIs(cfg.keywords_guard, True)
+
+    def test_keywords_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "haas-whisper.ini")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\nkeywords_file = missing.txt\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.load_config(bridge.CliOptions(config=path))
+
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\nkeywords_alpha = -1\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.load_config(bridge.CliOptions(config=path))
+
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\nkeywords_alpha = nan\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.load_config(bridge.CliOptions(config=path))
+
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\ndecoding = nucleus\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.load_config(bridge.CliOptions(config=path))
 
     def test_output_wrap_config(self):
         with tempfile.TemporaryDirectory() as td:
@@ -285,6 +403,188 @@ class TestParsing(unittest.TestCase):
     def test_fmt_ts(self):
         self.assertEqual(bridge.fmt_ts(3661.234, ","), "01:01:01,234")
         self.assertEqual(bridge.fmt_ts(0.0, "."), "00:00:00.000")
+
+    def test_parse_asr_json_lines(self):
+        stdout = ("\ufeff{\"file\":\"a.wav\",\"text\":\"カナリア\",\"stop\":\"complete\"}\n"
+                  "\nnot json\n"
+                  "{\"file\":\"b.wav\",\"text\":\"\",\"stop\":\"complete\"}\r\n")
+        entries = bridge.parse_asr_json_lines(stdout)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["text"], "カナリア")
+        self.assertEqual(entries[1]["file"], "b.wav")
+
+    def test_run_asr_decoding_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = os.path.join(td, "a.wav")
+            write_tone(wav, [(0.2, 0.0)])
+            ok = mock.Mock(returncode=0, stdout="", stderr="")
+            cfg = bridge.Config(
+                model="kanaria-v1.0", vad_model="silero-vad",
+                decoding="beam", device="Vulkan0", threads=1)
+            with mock.patch.object(bridge, "run_process", return_value=ok) as rp:
+                _, duration = bridge.run_asr(wav, "speech.exe", cfg)
+            self.assertAlmostEqual(duration, 0.2, places=3)
+            cmd = rp.call_args[0][0]
+            self.assertEqual(cmd[:3], ["speech.exe", "asr", "kanaria-v1.0"])
+            self.assertIn("--decoding", cmd)
+            self.assertEqual(cmd[cmd.index("--decoding") + 1], "beam")
+            self.assertIn("--timestamps", cmd)
+            self.assertEqual(cmd[-1], wav)
+
+            # 未指定なら --decoding を渡さない (Haas など既定のモデルでも安全)
+            cfg2 = bridge.Config(model="haas-ja-v1.5:q8_0",
+                                 vad_model="silero-vad")
+            with mock.patch.object(bridge, "run_process", return_value=ok) as rp2:
+                bridge.run_asr(wav, "speech.exe", cfg2)
+            cmd2 = rp2.call_args[0][0]
+            self.assertNotIn("--decoding", cmd2)
+
+    def test_split_wav_regions_with_padding(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = os.path.join(td, "a.wav")
+            write_tone(wav, [(2.0, 0.1)])
+            regions, files = bridge.split_wav_regions(
+                wav, [(0.5, 0.8), (1.2, 1.5), (1.8, 2.0)],
+                os.path.join(td, "regions"), pad_ms=300)
+            self.assertEqual(regions, [(0.5, 0.8), (1.2, 1.5), (1.8, 2.0)])
+            self.assertEqual(len(files), 3)
+            expected = [0.9, 0.9, 0.5]
+            for path, seconds in zip(files, expected):
+                with wave.open(path, "rb") as w:
+                    self.assertEqual(w.getnchannels(), 1)
+                    self.assertEqual(w.getsampwidth(), 2)
+                    self.assertEqual(w.getframerate(), 16000)
+                    self.assertAlmostEqual(
+                        w.getnframes() / float(w.getframerate()), seconds,
+                        places=3)
+
+    def test_vad_split_uses_raw_region_times(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = os.path.join(td, "a.wav")
+            write_tone(wav, [(2.0, 0.1)])
+            out = "a.wav\t0.500\t0.800\na.wav\t1.200\t1.500\n"
+            result = mock.Mock(returncode=0, stdout=out, stderr="")
+            cfg = bridge.Config(vad_model="silero-vad")
+            with mock.patch.object(bridge, "run_process", return_value=result) as rp:
+                regions, files = bridge.run_vad_split(
+                    wav, "speech.exe", cfg, os.path.join(td, "regions"))
+            cmd = rp.call_args[0][0]
+            self.assertEqual(cmd[:3], ["speech.exe", "vad", "silero-vad"])
+            self.assertEqual(cmd[cmd.index("--speech-pad-ms") + 1], "0")
+            self.assertEqual(cmd[cmd.index("--min-silence-duration-ms") + 1], "500")
+            self.assertEqual(cmd[cmd.index("--min-speech-duration-ms") + 1], "250")
+            self.assertEqual(cmd[cmd.index("--max-speech-duration-s") + 1], "10")
+            self.assertEqual(regions, [(0.5, 0.8), (1.2, 1.5)])
+            self.assertEqual(len(files), 2)
+            for path in files:
+                self.assertTrue(os.path.isfile(path))
+
+    def test_run_asr_with_keywords(self):
+        cfg = bridge.Config(
+            model="haas-ja-v1.5:q8_0", vad_model="silero-vad",
+            keywords=["カナリア=カナリア", "音声認識=オンセイニンシキ"],
+            keywords_alpha=1.5, keywords_guard=False, device="Vulkan0",
+            threads=1)
+        json_out = (
+            "{\"file\":\"region-0001.wav\",\"text\":\"カナリアです。\",\"stop\":\"complete\"}\n"
+            "{\"file\":\"region-0002.wav\",\"text\":\"音声認識。\",\"stop\":\"complete\"}\n")
+        result = mock.Mock(returncode=0, stdout=json_out, stderr="")
+        with tempfile.TemporaryDirectory() as td:
+            wav = os.path.join(td, "audio.wav")
+            write_tone(wav, [(3.5, 0.1)])
+            region_files = [os.path.join(td, "r1.wav"), os.path.join(td, "r2.wav")]
+            with mock.patch.object(
+                    bridge, "run_vad_split",
+                    return_value=([(0.5, 1.0), (2.0, 3.0)], region_files)
+            ) as split, mock.patch.object(bridge, "run_process",
+                                         return_value=result) as rp:
+                cues = bridge.run_asr_with_keywords(wav, "speech.exe", cfg)
+            self.assertTrue(split.called)
+            self.assertEqual(
+                os.path.basename(split.call_args[0][3]), "regions")
+            cmd = rp.call_args[0][0]
+            self.assertEqual(cmd[:3], ["speech.exe", "asr", "haas-ja-v1.5:q8_0"])
+            self.assertEqual(cmd[cmd.index("--keywords") + 1],
+                             "カナリア=カナリア\n音声認識=オンセイニンシキ")
+            self.assertEqual(cmd[cmd.index("--keywords-alpha") + 1], "1.5")
+            self.assertIn("--keywords-guard=false", cmd)
+            self.assertEqual(cmd[cmd.index("--format") + 1], "json")
+            self.assertNotIn("--timestamps", cmd)
+            self.assertNotIn("--vad", cmd)
+            self.assertEqual(cmd[-2:], region_files)
+            self.assertEqual(cues, [
+                (0.5, 1.0, "カナリアです。"),
+                (2.0, 3.0, "音声認識。"),
+            ])
+
+    def test_run_asr_with_keywords_without_vad(self):
+        cfg = bridge.Config(
+            model="haas-ja-v1.5:q8_0", vad_model="none",
+            keywords=["カナリア=カナリア"])
+        json_out = "{\"file\":\"audio.wav\",\"text\":\"カナリア\",\"stop\":\"complete\"}\n"
+        result = mock.Mock(returncode=0, stdout=json_out, stderr="")
+        with tempfile.TemporaryDirectory() as td:
+            wav = os.path.join(td, "audio.wav")
+            write_tone(wav, [(1.5, 0.1)])
+            with mock.patch.object(bridge, "run_vad_split") as split, \
+                 mock.patch.object(bridge, "run_process", return_value=result) as rp:
+                cues = bridge.run_asr_with_keywords(wav, "speech.exe", cfg)
+            self.assertFalse(split.called)
+            cmd = rp.call_args[0][0]
+            self.assertNotIn("--keywords-alpha", cmd)
+            self.assertNotIn("--keywords-guard", cmd)
+            self.assertEqual(cues, [(0.0, 1.5, "カナリア")])
+
+    def test_run_asr_with_keywords_batches(self):
+        cfg = bridge.Config(
+            model="haas-ja-v1.5:q8_0", vad_model="silero-vad",
+            keywords=["カナリア=カナリア"])
+        region_files = ["r1.wav", "r2.wav", "r3.wav"]
+        regions = [(0.1, 0.5), (1.0, 1.5), (2.0, 2.5)]
+        seen_calls = []
+
+        def fake_run(cmd, cfg=None):
+            files = cmd[cmd.index("--format") + 2:]
+            seen_calls.append(files)
+            lines = "".join(
+                "{\"file\":\"%s\",\"text\":\"%s\",\"stop\":\"complete\"}\n"
+                % (path, path)
+                for path in files)
+            return mock.Mock(returncode=0, stdout=lines, stderr="")
+
+        with mock.patch.object(
+                bridge, "run_vad_split", return_value=(regions, region_files)), \
+             mock.patch.object(bridge, "run_process", side_effect=fake_run), \
+             mock.patch.object(bridge, "KEYWORD_BATCH_MAX_FILES", 2):
+            cues = bridge.run_asr_with_keywords("audio.wav", "speech.exe", cfg)
+        self.assertEqual(seen_calls, [["r1.wav", "r2.wav"], ["r3.wav"]])
+        self.assertEqual(cues, [
+            (0.1, 0.5, "r1.wav"), (1.0, 1.5, "r2.wav"), (2.0, 2.5, "r3.wav")])
+
+    def test_process_file_keywords_branch(self):
+        with tempfile.TemporaryDirectory() as td:
+            inp = os.path.join(td, "input.wav")
+            write_tone(inp, [(0.2, 0.0)])
+            outdir = os.path.join(td, "out")
+
+            def fake_convert(input_path, wav_path, ffmpeg, highpass_hz, cfg):
+                write_tone(wav_path, [(1.0, 0.0)])
+
+            cfg = bridge.Config(
+                model="haas-ja-v1.5:q8_0", normalize="off",
+                keywords=["カナリア=カナリア"])
+            with mock.patch.object(bridge, "convert_to_wav", side_effect=fake_convert), \
+                 mock.patch.object(bridge, "run_asr_with_keywords",
+                                   return_value=[(0.5, 1.0, "カナリア。")]) as kw, \
+                 mock.patch.object(bridge, "run_asr",
+                                   side_effect=AssertionError("run_asr called")):
+                n = bridge.process_file(
+                    inp, outdir, ["srt", "vtt", "txt"],
+                    "speech.exe", "ffmpeg.exe", cfg)
+            self.assertEqual(n, 1)
+            self.assertTrue(kw.called)
+            with open(os.path.join(outdir, "input.srt"), encoding="utf-8") as f:
+                self.assertIn("00:00:00,500 --> 00:00:01,000", f.read())
 
 
 class TestWrapping(unittest.TestCase):
