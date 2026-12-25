@@ -13,7 +13,9 @@ Amatsukaze（rigaya 改造版）を**改造せずに**、Whisper の代わりに
 > Amatsukaze generate Japanese subtitles with speech.cpp's Haas-ja-v1.5
 > (or earlier Haas-ja-v1.0) and Kanaria v1.0. It also provides optional
 > per-utterance volume normalization for very quiet speech, Kanaria `beam`
-> decoding, and Haas `keywords` custom vocabulary.
+> decoding, Haas `keywords` custom vocabulary, Haas-ja-v1.5's
+> `transcript_mode` (verbatim / intended), and optional speaker-labeled
+> transcripts via speech.cpp's diarization.
 
 faster-whisper-xxl と同じコマンドラインを受け取り、内部で speech.cpp の
 ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Haas が苦手とする
@@ -37,6 +39,15 @@ ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Ha
   - `keywords_file` で語彙ファイルを読み込み可能
   - speech.cpp の仕様で `keywords` と `--timestamps` は併用できないため、
     VAD 区間ごとに認識して区間時刻を字幕に割り当てる
+- Haas-ja-v1.5 の表記モード `transcript_mode` を切り替え可能
+  - `verbatim` = 逐語表記（フィラーや言い直しを含む。speech.cpp の既定）
+  - `intended` = 意図表記（フィラーや言い直しを除く）
+  - 設定ファイル / 環境変数 / コマンドライン（Amatsukaze の whisper-option）から指定
+- **話者ラベル付きの文字起こし**（任意）
+  - `speaker_labels = true` で `speech diarize` による話者分離を実行
+  - SRT / VTT / TXT に `話者1: テキスト` の形式で出力
+  - 話者が異なる字幕キューは結合しない
+  - Haas / Kanaria のモデル、keywords 経路のどちらでも使用可能
 - 長い字幕を画面上で見切れないよう自動改行
   - 全角20文字相当を目安に、句読点や空白を優先して折り返し
   - `[output] wrap = false` / `--no-wrap` で無効化可能
@@ -66,6 +77,8 @@ ASR モデルを呼び出して SRT / VTT を書き出します。さらに、Ha
 - speech.cpp 0.20.0（Windows x64 Vulkan 版）
 - Haas-ja-v1.5 Q8_0 / Haas-ja-v1.0 Q4_K / Kanaria v1.0 Q8_0
 - Haas keywords による VAD 区間ごとの認識、Kanaria の beam デコード
+- Haas-ja-v1.5 の `transcript_mode`（verbatim / intended）、
+  話者ラベル（`speech diarize` + `nemotron-3-diarization`）
 
 ---
 
@@ -82,12 +95,16 @@ Amatsukaze
             │    ├─ 候補ごとに無音を削る
             │    └─ 区間 RMS を目標値まで増幅（ピーク制限つき）
             ├─ speech asr <model> --vad silero-vad --timestamps
+            │    [--transcript-mode verbatim|intended]
             │    → TSV (開始秒 / 終了秒 / テキスト)
             │  ※ Haas keywords 使用時は VAD 区間ごとに
             │    speech asr --keywords --format json で認識し、
             │    パディングなしの VAD 区間時刻を割り当て
-            └─ 近接キューをマージし、長い行を自動改行して
-               SRT / VTT を --output_dir へ出力
+            ├─ (任意) speaker_labels 有効時:
+            │    speech diarize <model> --format json
+            │    → 各キューに最も長く重なる話者を割り当て
+            └─ 近接キューをマージし (話者が違うキューは結合しない)、
+               長い行を自動改行して SRT / VTT / TXT を --output_dir へ出力
 ```
 
 Amatsukaze から渡される `--model large-v3-turbo` などは読み捨てます。
@@ -122,6 +139,8 @@ Windows の `CreateProcess` は `.bat` / `.cmd` を直接実行できないた�
 - Haas-ja-v1.5 モデル（Q8_0 約 0.68 GB / Q4_K 約 0.38 GB）、
   Haas-ja-v1.0、または Kanaria v1.0 モデル（約 0.28 GB）
 - silero-vad モデル（約 1.2 MB）
+- 話者ラベル付き文字起こしを使う場合は話者分離モデル
+  `nemotron-3-diarization`（約 106 MB）
 
 ### 3-2. ファイルを配置
 
@@ -160,6 +179,12 @@ PATH 上にあれば自動で見つけます。
 ```bat
 speech.exe pull haas-ja-v1.5:q8_0
 speech.exe pull silero-vad
+```
+
+話者ラベル付き文字起こし（3-7）を使う場合だけ、話者分離モデルも取得します。
+
+```bat
+speech.exe pull nemotron-3-diarization
 ```
 
 `haas-whisper.ini` の同梱既定は `model = haas-ja-v1.5:q8_0` です。
@@ -256,17 +281,98 @@ keywords = カナリア=カナリア\n音声認識=オンセイニンシキ
 - 語彙は固有名詞・専門用語向けです。一般的な同音異義語を大量に追加すると
   誤発動の原因になります。まずは番組で繰り返し誤変換される語だけに
   絞ってください。
+- `transcript_mode`（3-6）と `speaker_labels`（3-7）は keywords 使用時も
+  併用できます。
 
-### 3-6. 単体で動作確認
+### 3-6. Haas-ja-v1.5 の表記モード（逐語 / 意図）を切り替える
+
+Haas-ja-v1.5 は、話したとおりに書き起こす **逐語表記（`verbatim`）** と、
+フィラーや言い直しを除いて話し手の意図を書く **意図表記（`intended`）** を
+切り替えられます。speech.cpp のオプション名は `transcript_mode` です。
+
+| モード | 内容 |
+|---|---|
+| `verbatim` | 逐語表記。フィラー（「えー」「あの」など）や言い直しも含む。speech.cpp の既定 |
+| `intended` | 意図表記。フィラーや言い直しを除く |
+
+```ini
+[haas]
+; 空欄 / auto = speech.cpp の既定 (verbatim)
+transcript_mode = intended
+```
+
+- 環境変数 `HAAS_BRIDGE_TRANSCRIPT_MODE=intended`、コマンドライン
+  `--transcript-mode intended`、Amatsukaze の whisper-option
+  `--transcript-mode intended` でも指定できます。
+- `逐語` / `逐語表記` / `意図` / `意図表記` もそれぞれ `verbatim` / `intended`
+  として受け付けます。
+- 空欄 / `auto` のときは `--transcript-mode` を speech.cpp に渡さず、
+  speech.cpp の既定（`verbatim`）に任せます。
+- **Haas-ja-v1.5 専用**です。旧 Haas-ja-v1.0（dialogue 含む）と Kanaria v1.0 は
+  このオプションに対応していないため、空欄にしてください（指定すると
+  speech asr がエラーになります）。
+- keywords 使用時（3-5）も同じように指定できます。
+
+### 3-7. 話者ラベル付きで文字起こしする（話者分離）
+
+`speaker_labels = true` にすると、speech.cpp の話者分離モデル
+（`nemotron-3-diarization`）で「誰がいつ話しているか」を推定し、
+各字幕キューに最も長く重なる話者を付けて出力します。
+
+```ini
+[haas]
+speaker_labels = true
+; 話者分離モデル (既定: nemotron-3-diarization)
+diarization_model = nemotron-3-diarization
+```
+
+初回のみ話者分離モデルを取得します（3-3 参照）。
+
+```bat
+speech.exe pull nemotron-3-diarization
+```
+
+出力例（SRT / VTT / TXT 共通のラベル形式）:
+
+```text
+話者1: こんにちは。
+話者2: 今日はいい天気ですね。
+```
+
+- 話者番号は speech.cpp の仕様どおり、ファイル内で最初に話した順に
+  `話者1` から振られます。人物の名前ではなく、ファイルをまたいで同じ人物に
+  同じ番号が付くとは限りません。
+- 話者区間と字幕キューが重ならない場合は `話者不明: ...` になります。
+- 話者が異なる字幕キューは、近接していても結合しません
+  （結合対象は同じ話者のキューだけ）。
+- SRT / VTT では自動改行の幅計算にラベルも含め、ラベルの途中では改行しません。
+  TXT は自動改行せず、1キュー1行のままラベルを付けます。
+- コマンドライン: `--speaker-labels` / `--no-speaker-labels`
+  （`--speakers` / `--no-speakers` も同じ意味）、`--diarization-model MODEL`。
+- 環境変数: `HAAS_BRIDGE_SPEAKER_LABELS=true|false`、
+  `HAAS_BRIDGE_DIARIZATION_MODEL`。
+- ブリッジは ASR の後に、ファイル全体を `speech diarize <model> --format json` で
+  1回処理し、各キューと最も長く重なる話者を割り当てます。
+  そのため Haas / Kanaria のモデルや keywords 使用時の VAD 区間経路でも
+  同じように使えます（`speech asr --diarize` は `--vad` 必須で、keywords
+  経路の区間分割 WAV とは話者番号が揃わないため使いません）。
+- 話者分離には追加の処理時間がかかります（実測: 30 秒音声・Vulkan0 /
+  threads=1 で約 3 秒）。
+- 既定は `false`（オフ）です。
+- speech.cpp 0.20.0 で動作確認しています。話者分離機能のない古い speech.cpp
+  ではエラーになります。
+
+### 3-8. 単体で動作確認
 
 ```bat
 haas-whisper.exe "input.wav" --output_dir "out" -f srt --normalize medium
+haas-whisper.exe "input.wav" --output_dir "out" -f srt --transcript-mode intended --speaker-labels
 ```
 
 `out\input.srt` ができれば成功です。
 `input.aac` / `.mp4` / `.ts` なども ffmpeg が読める形式なら直接渡せます。
 
-### 3-7. Amatsukaze の設定
+### 3-9. Amatsukaze の設定
 
 1. **基本設定タブ → Whisper のパス**
    - `...\haas-whisper.exe` を指定
@@ -503,7 +609,9 @@ max_line_chars = 20
 - 半角文字は 0.5 文字として数えます（`max_line_chars = 20` なら半角40文字）。
 - 無効化する場合は `wrap = false`、または `--no-wrap` を指定します。
 - 1行の長さは `--wrap-chars 24` のようにコマンドラインでも変更できます。
-- TXT 出力は改行せず、1発話1行のままです。
+- 話者ラベル付きの場合も「話者1: 」を含めて折り返し、ラベルの途中では
+  改行しません。
+- TXT 出力は改行せず、1発話1行のままです（話者ラベルは行頭に付きます）。
 
 ### `[haas]`
 
@@ -518,11 +626,14 @@ max_line_chars = 20
 | `device` | 空 | `Vulkan0` / `cpu` / `gpu` など。空は自動 |
 | `threads` | `0` | speech.cpp の CPU スレッド数。0 は自動（CPU を大きく使う）。x264/x265 同時なら 1 |
 | `decoding` | 空 | Kanaria 用: `auto`（空）/ `greedy` / `beam`。Haas では空欄 |
+| `transcript_mode` | 空 | Haas-ja-v1.5 の表記: `auto`（空）/ `verbatim`（逐語）/ `intended`（意図）。空は speech.cpp の既定（`verbatim`）。旧 Haas / Kanaria では空欄 |
 | `keywords` | 空 | Haas 用のカスタム語彙。1行1語 `表記=読み`。改行は `\n` でも可 |
 | `keywords_file` | 空 | 語彙ファイル（UTF-8、1行1語）。`keywords` と結合 |
 | `keywords_alpha` | 空 | keywords の強さ（0より大きい数）。空は speech.cpp の既定 |
 | `keywords_guard` | 空 | `auto`（空）/ `true` / `false`。空は speech.cpp の既定（true） |
-| `merge` | `true` | 近接キューを結合する |
+| `speaker_labels` | `false` | `true` で話者ラベル（`話者1: ...`）を付ける。`speech diarize` を使用 |
+| `diarization_model` | `nemotron-3-diarization` | 話者分離モデル |
+| `merge` | `true` | 同じ話者の近接キューを結合する（話者が違うキューは結合しない） |
 | `merge_gap` | `0.30` | 結合する最大間隔[秒] |
 | `merge_max_chars` | `40` | 結合後の最大文字数 |
 
@@ -577,6 +688,9 @@ max_line_chars = 20
 | `HAAS_BRIDGE_AFFINITY` | speech.cpp の CPU（`5` / `0-3` / `0x3F` など） |
 | `HAAS_BRIDGE_FFMPEG_PRIORITY` | ffmpeg の優先度 |
 | `HAAS_BRIDGE_DECODING` | Kanaria のデコード方式（`auto` / `greedy` / `beam`） |
+| `HAAS_BRIDGE_TRANSCRIPT_MODE` | Haas-ja-v1.5 の表記（`auto` / `verbatim` / `intended`） |
+| `HAAS_BRIDGE_SPEAKER_LABELS` | 話者ラベル（`true` / `false`）。既定は無効 |
+| `HAAS_BRIDGE_DIARIZATION_MODEL` | 話者分離モデル（既定: `nemotron-3-diarization`） |
 | `HAAS_BRIDGE_KEYWORDS` | Haas のカスタム語彙（`\n` 区切り可） |
 | `HAAS_BRIDGE_KEYWORDS_FILE` | カスタム語彙ファイルのパス |
 | `HAAS_BRIDGE_KEYWORDS_ALPHA` | keywords の強さ（0より大きい数） |
@@ -656,6 +770,30 @@ speech.exe devices
 でデバイス名を確認し、`[haas] device` に設定します。
 Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CPU になります。
 
+### `transcript_mode` でエラーになる / 意図表記にならない
+
+- `transcript_mode` は Haas-ja-v1.5 専用です。旧 Haas-ja-v1.0 や Kanaria では
+  `transcript_mode` を空欄にしてください（指定すると speech asr がエラーに
+  なります）。
+- speech.cpp が古いと Haas-ja-v1.5 や `--transcript-mode` に対応していません。
+  `speech.exe --version` で 0.20.0 以降（0.20.0 で確認）か確認し、更新と
+  `speech.exe pull haas-ja-v1.5:q8_0` を行ってください。
+- 意図表記にしたいのに逐語のままの場合は、`transcript_mode = intended`
+  （または `--transcript-mode intended` / `HAAS_BRIDGE_TRANSCRIPT_MODE=intended`）
+  が、設定ファイル・環境変数・コマンドラインの優先順位で上書きされていないか
+  確認してください。
+
+### 話者ラベルが付かない / `speech diarize に失敗しました`
+
+- `speech.exe pull nemotron-3-diarization` で話者分離モデルを取得する
+- `speaker_labels = true`（または `--speaker-labels`）になっているか確認する
+- `speech.exe --version` で話者分離機能のある版（0.20.0 で確認）か確認する
+- 全キューが `話者不明` になる、またはラベルが付かない場合は、音声が
+  話者分離モデルで検出できない短さ・音量・重なりになっている可能性があります。
+  話者分離は字幕キュー単位の推定なので、1つのキューに複数話者が含まれると
+  最も長く重なった1人だけが付きます（話者区間が1つも取れなければラベルを
+  省略します）。
+
 ---
 
 ## 8. 既知の制限
@@ -666,7 +804,16 @@ Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CP
   通常の `--timestamps` 経路より粒度が粗くなります（音声は区間前後を
   パディングして認識しますが、字幕時刻にはパディングを含めません）。
 - Kanaria v1.0 は `keywords` / hotwords に対応していません。
-- `decoding` は Kanaria 用です。Haas では空欄のままにしてください。
+- `decoding` は Kanaria 用、`transcript_mode` は Haas-ja-v1.5 用です。
+  Haas では `decoding` を空欄のままにしてください。旧 Haas-ja-v1.0 と Kanaria
+  では `transcript_mode` を空欄にしてください。
+- 話者ラベルは speech.cpp の話者分離（`speech diarize` +
+  `nemotron-3-diarization`）による推定です。話者番号はファイル内の初出順で、
+  人物の名前ではありません。複数話者の重なりや BGM・笑い声などでは誤ることが
+  あります。また字幕キュー単位で最も長く重なる話者を1人だけ付けるため、
+  1キュー内の話者交代には対応しません。
+- 話者ラベルを有効にすると `speech diarize` の分だけ処理時間が増えます
+  （30 秒音声・Vulkan0 / threads=1 で約 3 秒）。既定は無効です。
 - Haas-ja-v1.5 と speech.cpp の keywords には speech.cpp 0.20.0 以降が必要です。
 - 出力は SRT / VTT / TXT です。ASS や JSON は書きません。
 - Amatsukaze の「Whisper モデル」選択は無視されます。
@@ -680,6 +827,9 @@ Vulkan 版 `speech.exe` と GPU ドライバの組み合わせによっては CP
   確認済みです。speech.cpp 0.20.0 では、Haas-ja-v1.5 Q8_0（通常経路と
   keywords 経路）、Haas-ja-v1.0 Q4_K、Kanaria v1.0 Q8_0（greedy / beam）の
   SRT/VTT 出力（無音時の空出力を含む）をブリッジ経由で確認しました。
+  新機能の `transcript_mode`（verbatim / intended）と話者ラベル
+  （`speaker_labels` + `nemotron-3-diarization`）は、speech.cpp 0.20.0 の
+  `speech.exe` に対してブリッジ単体（通常経路 / keywords 経路）で確認しました。
   ただし、すべての Amatsukaze バージョン・プロファイルでの動作を
   保証するものではありません。
 
@@ -696,7 +846,10 @@ python -m unittest discover -s tests -v
 外部の `speech.exe` / `ffmpeg.exe` を使わない純粋ロジックのテストです。
 合成音声に対して、小さい区間だけが持ち上がり、大きい区間が変わらないこと、
 Kanaria の `decoding` 指定、Haas の `keywords` / `keywords_file` の設定、
-VAD 区間の切り出しと JSON 認識結果からの字幕時刻割り当てなどを確認します。
+VAD 区間の切り出しと JSON 認識結果からの字幕時刻割り当てのほか、
+Haas-ja-v1.5 の `transcript_mode`、話者ラベルの設定・`speech diarize` の
+コマンド生成・話者区間とキューの対応付け・話者ごとの結合抑止・
+ラベル付き SRT/VTT/TXT 出力を確認します。
 
 ### ランチャの再ビルド
 

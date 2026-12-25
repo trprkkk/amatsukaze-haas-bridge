@@ -21,17 +21,23 @@ Amatsukaze からの呼び出し例:
      これにより「Haas で極端に小さい発話が丸ごと抜ける」のを防ぐ。
   3. speech asr <model> --vad silero-vad --timestamps で TSV 取得
      (TSV形式: ファイル名 \t 開始秒 \t 終了秒 \t テキスト)
+     Haas-ja-v1.5 の表記は --transcript-mode verbatim (逐語) / intended (意図)
+     で切り替える (transcript_mode 設定)。
      keywords 使用時は --timestamps が使えないため、VAD 区間ごとに
      speech asr --format json で認識し、区間時刻を割り当てる
-  4. 近接キューを軽くマージして SRT / VTT を --output_dir に書き出す
-     (長い字幕は読みやすい位置で自動改行する)
-  5. 成功時は終了コード 0 (Amatsukaze は終了コードを厳密にチェックする)
+  4. (任意) 話者ラベル: speech diarize <model> --format json で話者区間を取得し、
+     各キューに最も長く重なる話者を付ける (speaker_labels 設定)
+  5. 同じ話者の近接キューを軽くマージして SRT / VTT / TXT を --output_dir に
+     書き出す (長い字幕は読みやすい位置で自動改行する。話者ラベルは「話者1: ...」)
+  6. 成功時は終了コード 0 (Amatsukaze は終了コードを厳密にチェックする)
 
 設定は haas-whisper.ini、環境変数、コマンドラインの順で上書きできる。
   HAAS_BRIDGE_NORMALIZE=off|weak|medium|strong|max
   HAAS_BRIDGE_SPEECH, HAAS_BRIDGE_FFMPEG, HAAS_BRIDGE_MODEL,
   HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG, HAAS_BRIDGE_VAD_THRESHOLD,
-  HAAS_BRIDGE_DECODING=greedy|beam, HAAS_BRIDGE_KEYWORDS,
+  HAAS_BRIDGE_DECODING=greedy|beam, HAAS_BRIDGE_TRANSCRIPT_MODE=verbatim|intended,
+  HAAS_BRIDGE_SPEAKER_LABELS, HAAS_BRIDGE_DIARIZATION_MODEL,
+  HAAS_BRIDGE_KEYWORDS,
   HAAS_BRIDGE_KEYWORDS_FILE, HAAS_BRIDGE_KEYWORDS_ALPHA,
   HAAS_BRIDGE_KEYWORDS_GUARD,
   HAAS_BRIDGE_WRAP, HAAS_BRIDGE_MAX_LINE_CHARS,
@@ -54,10 +60,10 @@ import unicodedata
 import wave
 from array import array
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 APP_NAME = "haas-whisper-bridge"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 
 # Amatsukaze と同じく、子プロセスのコンソールを出さない
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -212,6 +218,41 @@ def normalize_decoding(value: Optional[str]) -> str:
     if v in ("greedy", "beam"):
         return v
     raise BridgeError("decoding が不正です: %r (auto / greedy / beam)" % value)
+
+
+TRANSCRIPT_MODE_ALIASES = {
+    "verbatim": "verbatim", "逐語": "verbatim", "逐語表記": "verbatim",
+    "intended": "intended", "意図": "intended", "意図表記": "intended",
+}
+
+
+def normalize_transcript_mode(value: Optional[str]) -> str:
+    """Haas-ja-v1.5 の表記モード。空/auto は speech.cpp の既定 (verbatim)。
+
+    speech.cpp のオプション名 transcript_mode の値をそのまま渡す。
+    verbatim = 逐語表記 (フィラー・言い直しを含む)
+    intended = 意図表記 (フィラー・言い直しを除く)
+    """
+    v = (value or "").strip().strip("\"'").lower()
+    if v in ("", "auto", "default", "自動", "既定"):
+        return ""
+    if v in TRANSCRIPT_MODE_ALIASES:
+        return TRANSCRIPT_MODE_ALIASES[v]
+    raise BridgeError(
+        "transcript_mode が不正です: %r (auto / verbatim / intended)" % value)
+
+
+Cue = Union[Tuple[float, float, str],
+            Tuple[float, float, str, Optional[int]]]
+
+DEFAULT_DIARIZATION_MODEL = "nemotron-3-diarization"
+
+
+def speaker_label(speaker: Optional[int]) -> str:
+    """話者番号 (speech.cpp は 0 始まり) を字幕用のラベルにする。"""
+    if isinstance(speaker, int) and speaker >= 0:
+        return "話者%d" % (speaker + 1)
+    return "話者不明"
 
 
 def parse_optional_bool(value: Optional[str]) -> Optional[bool]:
@@ -506,6 +547,9 @@ class Config:
     device: str = ""
     threads: int = 0
     decoding: str = ""                    # Kanaria: "" (既定) / greedy / beam
+    transcript_mode: str = ""             # Haas-ja-v1.5: "" (既定) / verbatim / intended
+    speaker_labels: bool = False          # 話者ラベル (speech diarize) を付ける
+    diarization_model: str = DEFAULT_DIARIZATION_MODEL
     keywords: List[str] = field(default_factory=list)  # Haas: カスタム語彙
     keywords_file: Optional[str] = None
     keywords_alpha: Optional[float] = None
@@ -548,6 +592,9 @@ class CliOptions:
     affinity: Optional[str] = None
     ffmpeg_priority: Optional[str] = None
     decoding: Optional[str] = None
+    transcript_mode: Optional[str] = None
+    speaker_labels: Optional[str] = None
+    diarization_model: Optional[str] = None
     keywords: List[str] = field(default_factory=list)
     keywords_file: Optional[str] = None
     keywords_alpha: Optional[float] = None
@@ -619,6 +666,32 @@ def parse_args(argv: List[str]) -> CliOptions:
                 cli.decoding = argv[i]
         elif a.startswith("--decoding="):
             cli.decoding = a.split("=", 1)[1]
+        elif a in ("--transcript-mode", "--transcript_mode"):
+            i += 1
+            if i < len(argv):
+                cli.transcript_mode = argv[i]
+        elif a.startswith("--transcript-mode=") or a.startswith("--transcript_mode="):
+            cli.transcript_mode = a.split("=", 1)[1]
+        elif a in ("--speaker-labels", "--speaker_labels", "--speakers"):
+            if i + 1 < len(argv) and argv[i + 1].strip().strip("\"'").lower() in (
+                    "auto", "default", "true", "false", "1", "0",
+                    "yes", "no", "on", "off", "有効", "無効"):
+                i += 1
+                cli.speaker_labels = argv[i]
+            else:
+                cli.speaker_labels = "true"
+        elif a in ("--no-speaker-labels", "--no-speaker_labels", "--no-speakers"):
+            cli.speaker_labels = "false"
+        elif (a.startswith("--speaker-labels=") or a.startswith("--speaker_labels=")
+              or a.startswith("--speakers=")):
+            cli.speaker_labels = a.split("=", 1)[1]
+        elif a in ("--diarization-model", "--diarization_model", "--speaker-model"):
+            i += 1
+            if i < len(argv):
+                cli.diarization_model = argv[i]
+        elif (a.startswith("--diarization-model=") or a.startswith("--diarization_model=")
+              or a.startswith("--speaker-model=")):
+            cli.diarization_model = a.split("=", 1)[1]
         elif a in ("--keywords", "--keyword"):
             i += 1
             if i < len(argv):
@@ -775,6 +848,14 @@ def load_config(cli: CliOptions) -> Config:
         cfg.threads = _cp_int(cp, "haas", "threads", cfg.threads)
         cfg.decoding = normalize_decoding(
             _cp_get(cp, "haas", "decoding", cfg.decoding))
+        cfg.transcript_mode = normalize_transcript_mode(
+            _cp_get(cp, "haas", "transcript_mode", cfg.transcript_mode))
+        speaker_labels = parse_optional_bool(
+            _cp_get(cp, "haas", "speaker_labels"))
+        if speaker_labels is not None:
+            cfg.speaker_labels = speaker_labels
+        cfg.diarization_model = (_cp_get(cp, "haas", "diarization_model")
+                                 or cfg.diarization_model)
         cfg.keywords = split_keyword_text(_cp_get(cp, "haas", "keywords"))
         cfg.keywords_file = clean_path(_cp_get(cp, "haas", "keywords_file"))
         cfg.keywords_alpha = _cp_optional_float(cp, "haas", "keywords_alpha")
@@ -863,6 +944,15 @@ def load_config(cli: CliOptions) -> Config:
         cfg.ffmpeg_priority = normalize_priority(env["HAAS_BRIDGE_FFMPEG_PRIORITY"])
     if env.get("HAAS_BRIDGE_DECODING") is not None:
         cfg.decoding = normalize_decoding(env["HAAS_BRIDGE_DECODING"])
+    if env.get("HAAS_BRIDGE_TRANSCRIPT_MODE") is not None:
+        cfg.transcript_mode = normalize_transcript_mode(
+            env["HAAS_BRIDGE_TRANSCRIPT_MODE"])
+    if env.get("HAAS_BRIDGE_SPEAKER_LABELS") is not None:
+        speaker_labels = parse_optional_bool(env["HAAS_BRIDGE_SPEAKER_LABELS"])
+        cfg.speaker_labels = bool(speaker_labels) if speaker_labels is not None else False
+    if env.get("HAAS_BRIDGE_DIARIZATION_MODEL") is not None:
+        cfg.diarization_model = (env["HAAS_BRIDGE_DIARIZATION_MODEL"].strip()
+                                 or cfg.diarization_model)
     if env.get("HAAS_BRIDGE_KEYWORDS") is not None:
         cfg.keywords = split_keyword_text(env["HAAS_BRIDGE_KEYWORDS"])
     if env.get("HAAS_BRIDGE_KEYWORDS_FILE") is not None:
@@ -903,6 +993,14 @@ def load_config(cli: CliOptions) -> Config:
         cfg.ffmpeg_priority = normalize_priority(cli.ffmpeg_priority)
     if cli.decoding is not None:
         cfg.decoding = normalize_decoding(cli.decoding)
+    if cli.transcript_mode is not None:
+        cfg.transcript_mode = normalize_transcript_mode(cli.transcript_mode)
+    if cli.speaker_labels is not None:
+        speaker_labels = parse_optional_bool(cli.speaker_labels)
+        cfg.speaker_labels = bool(speaker_labels) if speaker_labels is not None else False
+    if cli.diarization_model is not None:
+        cfg.diarization_model = (clean_path(cli.diarization_model)
+                                 or cfg.diarization_model)
     if cli.keywords:
         parsed_keywords: List[str] = []
         for item in cli.keywords:
@@ -945,6 +1043,9 @@ def load_config(cli: CliOptions) -> Config:
     if cfg.keywords_alpha is not None and (
             not math.isfinite(cfg.keywords_alpha) or cfg.keywords_alpha <= 0):
         raise BridgeError("keywords_alpha は 0 より大きい有限の数にしてください")
+    if cfg.speaker_labels and not cfg.diarization_model:
+        raise BridgeError(
+            "speaker_labels を有効にするには diarization_model を指定してください")
 
     tool_base = os.path.dirname(cfg.config_path) if cfg.config_path else base_dir()
     cfg.speech = resolve_tool_path(cfg.speech, tool_base)
@@ -1346,6 +1447,8 @@ def run_asr(wav_path: str, speech: str, cfg: Config) -> Tuple[str, float]:
         ]
     if cfg.decoding:
         cmd += ["--decoding", cfg.decoding]
+    if cfg.transcript_mode:
+        cmd += ["--transcript-mode", cfg.transcript_mode]
     if cfg.device:
         cmd += ["--device", cfg.device]
     if cfg.threads > 0:
@@ -1468,6 +1571,8 @@ def run_asr_with_keywords(wav_path: str, speech: str, cfg: Config
         base_cmd += ["--keywords-guard=" + ("true" if cfg.keywords_guard else "false")]
     if cfg.decoding:
         base_cmd += ["--decoding", cfg.decoding]
+    if cfg.transcript_mode:
+        base_cmd += ["--transcript-mode", cfg.transcript_mode]
     if cfg.device:
         base_cmd += ["--device", cfg.device]
     if cfg.threads > 0:
@@ -1513,12 +1618,126 @@ def run_asr_with_keywords(wav_path: str, speech: str, cfg: Config
     return cues
 
 
-def parse_asr_stdout(stdout: str, duration: float) -> List[Tuple[float, float, str]]:
-    cues: List[Tuple[float, float, str]] = []
+def parse_diarization_segments(stdout: str) -> List[Tuple[float, float, int]]:
+    """speech diarize --format json の出力から (開始, 終了, 話者番号) を取り出す。"""
+    entries: List[dict] = []
+    text = (stdout or "").lstrip("\ufeff")
+    try:
+        # 複数行に整形された JSON でも読めるように、まず全体を読む
+        obj = json.loads(text)
+    except (TypeError, ValueError):
+        obj = None
+    if isinstance(obj, dict):
+        entries = [obj]
+    elif isinstance(obj, list):
+        entries = [x for x in obj if isinstance(x, dict)]
+    if not entries:
+        entries = parse_asr_json_lines(text)
+    segments: List[Tuple[float, float, int]] = []
+    for entry in entries:
+        raw_segments = entry.get("segments") or []
+        if not isinstance(raw_segments, list):
+            continue
+        for seg in raw_segments:
+            if not isinstance(seg, dict):
+                continue
+            try:
+                start = float(seg.get("start"))
+                end = float(seg.get("end"))
+                speaker = int(seg.get("speaker"))
+            except (TypeError, ValueError):
+                continue
+            if end <= start or speaker < 0:
+                continue
+            segments.append((max(0.0, start), end, speaker))
+    segments.sort(key=lambda s: (s[0], s[1], s[2]))
+    return segments
+
+
+def run_diarization(wav_path: str, speech: str, cfg: Config
+                    ) -> List[Tuple[float, float, int]]:
+    """speech diarize で発話区間ごとの話者を取得する。"""
+    cmd = [speech, "diarize", cfg.diarization_model, "--format", "json"]
+    if cfg.device:
+        cmd += ["--device", cfg.device]
+    if cfg.threads > 0:
+        cmd += ["--threads", str(cfg.threads)]
+    cmd.append(wav_path)
+    r = run_process(cmd, cfg=cfg)
+    if r.returncode != 0:
+        raise BridgeError(
+            "speech diarize に失敗しました (speech.cpp の話者分離機能と話者分離"
+            "モデルが必要です。speech.cpp 0.20.0 で動作確認。"
+            "`speech.exe pull %s` も確認してください):\n%s"
+            % (cfg.diarization_model, tail(r.stderr)))
+    _log_loaded_stderr(r.stderr)
+    segments = parse_diarization_segments(r.stdout)
+    if not segments:
+        warn("speech diarize が話者区間を返しませんでした")
+    return segments
+
+
+def best_speaker_for_cue(start: float, end: float,
+                         segments: List[Tuple[float, float, int]]
+                         ) -> Optional[int]:
+    """キューと最も長く重なる話者を返す。重なりがなければ None。"""
+    overlaps = {}  # speaker -> seconds
+    for seg_start, seg_end, speaker in segments:
+        a = max(start, seg_start)
+        b = min(end, seg_end)
+        if b > a:
+            overlaps[speaker] = overlaps.get(speaker, 0.0) + (b - a)
+    if not overlaps:
+        return None
+    # 重なりが最大の話者。同点なら話者番号が小さい方。
+    return min(overlaps.items(), key=lambda item: (-item[1], item[0]))[0]
+
+
+def attach_speakers(cues: List[Cue],
+                    segments: List[Tuple[float, float, int]]
+                    ) -> List[Tuple[float, float, str, Optional[int]]]:
+    """各キューに話者を付与して 4 要素タプルにする。"""
+    labeled: List[Tuple[float, float, str, Optional[int]]] = []
+    for cue in cues:
+        start, end, text = cue[0], cue[1], cue[2]
+        speaker = best_speaker_for_cue(start, end, segments)
+        if speaker is None and len(cue) >= 4:
+            speaker = cue[3]
+        labeled.append((start, end, text, speaker))
+    return labeled
+
+
+def parse_asr_stdout(stdout: str, duration: float) -> List[Cue]:
+    cues: List[Cue] = []
     for raw in (stdout or "").splitlines():
         line = raw.strip("\ufeff\r\n")
         if not line:
             continue
+        # speech.cpp の --speakers 出力: FILE<TAB>START<TAB>END<TAB>SPEAKER<TAB>TEXT
+        five = line.split("\t", 4)
+        if len(five) == 5:
+            raw_speaker = five[3].strip()
+            if raw_speaker == "-":
+                speaker: Optional[int] = None
+            elif raw_speaker.isdigit():
+                speaker = int(raw_speaker)
+            else:
+                speaker = -1
+            if speaker is None or speaker >= 0:
+                text = five[4].strip()
+                if not text:
+                    continue
+                try:
+                    start = float(five[1])
+                    end = float(five[2])
+                except ValueError:
+                    cues.append((0.0, duration if duration > 0 else 0.1,
+                                 text, speaker))
+                    continue
+                if end <= start:
+                    end = start + 0.1
+                cues.append((max(0.0, start), end, text, speaker))
+                continue
         parts = line.split("\t", 3)
         if len(parts) < 4:
             continue
@@ -1538,28 +1757,42 @@ def parse_asr_stdout(stdout: str, duration: float) -> List[Tuple[float, float, s
     return cues
 
 
-def merge_cues(cues: List[Tuple[float, float, str]], cfg: Config
-               ) -> List[Tuple[float, float, str]]:
+def _cue_merge_key(cue: Cue) -> Tuple[bool, Optional[int]]:
+    """3要素キュー (話者なし) と 4要素キュー (話者あり) を区別する。"""
+    return (True, cue[3]) if len(cue) >= 4 else (False, None)
+
+
+def _cue_with(cue: Cue, start: float, end: float, text: str) -> Cue:
+    if len(cue) >= 4:
+        return (start, end, text, cue[3])
+    return (start, end, text)
+
+
+def merge_cues(cues: List[Cue], cfg: Config) -> List[Cue]:
     if not cfg.merge:
-        return sorted(cues)
-    out: List[Tuple[float, float, str]] = []
-    for start, end, text in sorted(cues):
+        return sorted(cues, key=lambda cue: (cue[0], cue[1]))
+    out: List[Cue] = []
+    for cue in sorted(cues, key=lambda c: (c[0], c[1])):
+        start, end, text = cue[0], cue[1], cue[2]
         start = max(0.0, start)
         end = max(end, start + 0.1)
         if out:
-            ps, pe, ptext = out[-1]
+            prev = out[-1]
+            ps, pe, ptext = prev[0], prev[1], prev[2]
+            # 話者が違うキューは結合しない (ラベルが誤らないように)
+            same_speaker = _cue_merge_key(prev) == _cue_merge_key(cue)
             combined_len = len(ptext) + len(text)
-            if start < pe:
+            if same_speaker and start < pe:
                 if combined_len <= cfg.merge_max_chars:
-                    out[-1] = (ps, max(pe, end), ptext + text)
+                    out[-1] = _cue_with(prev, ps, max(pe, end), ptext + text)
                     continue
                 start = pe
-            if (start - pe <= cfg.merge_gap
+            if (same_speaker and start - pe <= cfg.merge_gap
                     and combined_len <= cfg.merge_max_chars
                     and end - ps <= 7.5):
-                out[-1] = (ps, end, ptext + text)
+                out[-1] = _cue_with(prev, ps, end, ptext + text)
                 continue
-        out.append((start, end, text))
+        out.append(_cue_with(cue, start, end, text))
     return out
 
 
@@ -1614,11 +1847,13 @@ def _splits_ascii_word(text: str, i: int) -> bool:
     return False
 
 
-def wrap_subtitle_text(text: str, max_chars: int = 20) -> str:
+def wrap_subtitle_text(text: str, max_chars: int = 20,
+                       min_break: int = 0) -> str:
     """長い字幕を読みやすい位置で複数行に折り返す。
 
     max_chars は全角文字換算の1行あたり文字数 (半角は 0.5 文字)。
     句読点や空白を優先し、なければ左右の長さが揃う位置で改行する。
+    min_break は先頭行で改行してはいけない最小文字位置 (話者ラベルの保護用)。
     """
     flat = _safe_text(text)
     if not flat:
@@ -1629,6 +1864,7 @@ def wrap_subtitle_text(text: str, max_chars: int = 20) -> str:
 
     lines: List[str] = []
     remaining = flat
+    first_line = True
     while remaining:
         remaining = remaining.lstrip()
         if not remaining:
@@ -1637,6 +1873,8 @@ def wrap_subtitle_text(text: str, max_chars: int = 20) -> str:
             lines.append(remaining.rstrip())
             break
 
+        lo = max(0, int(min_break)) if first_line else 0
+        first_line = False
         widths = [0]
         for ch in remaining:
             widths.append(widths[-1] + _char_width(ch))
@@ -1647,7 +1885,7 @@ def wrap_subtitle_text(text: str, max_chars: int = 20) -> str:
 
         best_score: Optional[float] = None
         best_i: Optional[int] = None
-        for i in range(1, len(remaining)):
+        for i in range(max(1, lo), len(remaining)):
             w = widths[i]
             if w > max_units:
                 break
@@ -1670,11 +1908,14 @@ def wrap_subtitle_text(text: str, max_chars: int = 20) -> str:
 
         if best_i is None:
             # 禁則だけで候補がなくなった場合の保険
-            best_i = 1
-            for i in range(1, len(remaining)):
+            best_i = None
+            for i in range(max(1, lo), len(remaining)):
                 if widths[i] > max_units:
                     break
                 best_i = i
+            if best_i is None:
+                # 話者ラベルだけで幅を使い切る場合など、禁則より継続を優先
+                best_i = max(1, min(lo, len(remaining) - 1))
 
         line = remaining[:best_i].rstrip()
         if not line:
@@ -1691,20 +1932,33 @@ def format_subtitle_text(text: str, cfg: Config) -> str:
     return _safe_text(text)
 
 
-def write_srt(cues: List[Tuple[float, float, str]], path: str,
+def format_cue_text(cue: Cue, cfg: Config) -> str:
+    """字幕1キュー分のテキスト。話者付きなら「話者1: ...」を付ける。"""
+    text = cue[2]
+    if len(cue) < 4:
+        return format_subtitle_text(text, cfg)
+    prefix = speaker_label(cue[3]) + ": "
+    if not cfg.wrap:
+        return _safe_text(prefix + text)
+    # 先頭行はラベルを含めた幅で折り返し、ラベルの途中では改行しない
+    return wrap_subtitle_text(prefix + _safe_text(text),
+                              cfg.wrap_max_chars, min_break=len(prefix))
+
+
+def write_srt(cues: List[Cue], path: str,
               cfg: Optional[Config] = None) -> None:
     if cfg is None:
         cfg = Config()
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         if not cues:
             return
-        for idx, (start, end, text) in enumerate(cues, 1):
+        for idx, cue in enumerate(cues, 1):
             f.write("%d\n%s --> %s\n%s\n\n"
-                    % (idx, fmt_ts(start, ","), fmt_ts(end, ","),
-                       format_subtitle_text(text, cfg)))
+                    % (idx, fmt_ts(cue[0], ","), fmt_ts(cue[1], ","),
+                       format_cue_text(cue, cfg)))
 
 
-def write_vtt(cues: List[Tuple[float, float, str]], path: str,
+def write_vtt(cues: List[Cue], path: str,
               cfg: Optional[Config] = None) -> None:
     if cfg is None:
         cfg = Config()
@@ -1712,16 +1966,20 @@ def write_vtt(cues: List[Tuple[float, float, str]], path: str,
         if not cues:
             return
         f.write("WEBVTT\n\n")
-        for start, end, text in cues:
+        for cue in cues:
             f.write("%s --> %s\n%s\n\n"
-                    % (fmt_ts(start, "."), fmt_ts(end, "."),
-                       format_subtitle_text(text, cfg)))
+                    % (fmt_ts(cue[0], "."), fmt_ts(cue[1], "."),
+                       format_cue_text(cue, cfg)))
 
 
-def write_txt(cues: List[Tuple[float, float, str]], path: str) -> None:
+def write_txt(cues: List[Cue], path: str,
+              cfg: Optional[Config] = None) -> None:
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        for _, _, text in cues:
-            f.write(_safe_text(text) + "\n")
+        for cue in cues:
+            if len(cue) >= 4:
+                f.write(speaker_label(cue[3]) + ": " + _safe_text(cue[2]) + "\n")
+            else:
+                f.write(_safe_text(cue[2]) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1766,17 +2024,34 @@ def process_file(input_path: str, output_dir: Optional[str], formats: List[str],
             log("normalize: %s" % cfg.normalize)
             normalize_wav(wav_path, speech, cfg)
 
-        log("asr: model=%s vad=%s device=%s threads=%s%s"
+        log("asr: model=%s vad=%s device=%s threads=%s%s%s"
             % (cfg.model, cfg.vad_model or "none", cfg.device or "auto",
                cfg.threads or "auto",
-               (" decoding=" + cfg.decoding) if cfg.decoding else ""))
+               (" decoding=" + cfg.decoding) if cfg.decoding else "",
+               (" transcript_mode=" + cfg.transcript_mode)
+               if cfg.transcript_mode else ""))
+        if cfg.speaker_labels:
+            log("speakers: speaker labels on (diarization model=%s)"
+                % cfg.diarization_model)
         if keywords_enabled(cfg):
             log("keywords: %d entries (VAD regions without timestamps)"
                 % len(cfg.keywords))
-            cues = merge_cues(run_asr_with_keywords(wav_path, speech, cfg), cfg)
+            raw_cues = run_asr_with_keywords(wav_path, speech, cfg)
         else:
             stdout, duration = run_asr(wav_path, speech, cfg)
-            cues = merge_cues(parse_asr_stdout(stdout, duration), cfg)
+            raw_cues = parse_asr_stdout(stdout, duration)
+
+        if cfg.speaker_labels and raw_cues:
+            log("speakers: diarizing with %s" % cfg.diarization_model)
+            segments = run_diarization(wav_path, speech, cfg)
+            if segments:
+                labeled = attach_speakers(raw_cues, segments)
+                known = sum(1 for cue in labeled if cue[3] is not None)
+                log("speakers: %d/%d cues labeled" % (known, len(labeled)))
+                raw_cues = labeled
+            else:
+                warn("speakers: 話者区間が取れないため話者ラベルを省略します")
+        cues = merge_cues(raw_cues, cfg)
 
         if not cues:
             warn("no speech recognized in %s" % input_path)
@@ -1787,7 +2062,7 @@ def process_file(input_path: str, output_dir: Optional[str], formats: List[str],
             elif fmt == "vtt":
                 write_vtt(cues, path, cfg)
             elif fmt == "txt":
-                write_txt(cues, path)
+                write_txt(cues, path, cfg)
             else:
                 warn("未対応の出力形式をスキップします: %s" % fmt)
                 continue
@@ -1823,6 +2098,10 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
   --affinity CPUS        speech.cpp の CPU (例: 5, 0-3, 0,2,4, 0x3F)
   --ffmpeg-priority L    ffmpeg の優先度 (inherit / normal / below_normal / idle)
   --decoding MODE        Kanaria のデコード方式: auto / greedy / beam (既定: auto)
+  --transcript-mode MODE Haas-ja-v1.5 の表記: auto / verbatim (逐語) / intended (意図)
+  --speaker-labels       話者ラベルを付ける (既定: オフ, speech diarize を使用)
+  --no-speaker-labels    話者ラベルを付けない
+  --diarization-model M  話者分離モデル (既定: nemotron-3-diarization)
   --keywords TEXT        Haas のカスタム語彙 (1行1語, 例: "単語=読み")
   --keywords-file FILE   カスタム語彙ファイル (UTF-8, 1行1語, keywords と結合)
   --keywords-alpha N     keywords の強さ (0より大きい数)
@@ -1845,13 +2124,18 @@ Amatsukaze では「Whisper のパス」に haas-whisper.exe を指定してく�
   HAAS_BRIDGE_MODEL, HAAS_BRIDGE_VAD, HAAS_BRIDGE_MAX_SEG,
   HAAS_BRIDGE_VAD_THRESHOLD, HAAS_BRIDGE_THREADS, HAAS_BRIDGE_PRIORITY,
   HAAS_BRIDGE_AFFINITY, HAAS_BRIDGE_FFMPEG_PRIORITY,
-  HAAS_BRIDGE_DECODING, HAAS_BRIDGE_KEYWORDS, HAAS_BRIDGE_KEYWORDS_FILE,
+  HAAS_BRIDGE_DECODING, HAAS_BRIDGE_TRANSCRIPT_MODE,
+  HAAS_BRIDGE_SPEAKER_LABELS, HAAS_BRIDGE_DIARIZATION_MODEL,
+  HAAS_BRIDGE_KEYWORDS, HAAS_BRIDGE_KEYWORDS_FILE,
   HAAS_BRIDGE_KEYWORDS_ALPHA, HAAS_BRIDGE_KEYWORDS_GUARD,
   HAAS_BRIDGE_CONFIG, HAAS_BRIDGE_WRAP, HAAS_BRIDGE_MAX_LINE_CHARS
 
 Haas の keywords は speech.cpp の仕様で --timestamps と併用できません。
 ブリッジは VAD 区間ごとに認識して区間の開始・終了時刻を字幕に使います。
 Kanaria は keywords に対応していません。
+transcript_mode は Haas-ja-v1.5 専用です (旧 Haas-ja-v1.0 / Kanaria は非対応)。
+話者ラベルは speech.cpp 0.20.0 で動作確認済み。話者分離モデルも必要です
+(初回は `speech.exe pull nemotron-3-diarization`)。
 """ % {"name": APP_NAME, "ver": APP_VERSION})
 
 
@@ -1891,6 +2175,10 @@ def main(argv: List[str]) -> int:
                cfg.ffmpeg_priority, cfg.threads or "auto"))
         if cfg.decoding:
             log("decoding: %s" % cfg.decoding)
+        if cfg.transcript_mode:
+            log("transcript_mode: %s" % cfg.transcript_mode)
+        if cfg.speaker_labels:
+            log("speakers: on (diarization model=%s)" % cfg.diarization_model)
         if cfg.keywords:
             log("keywords: %d entries" % len(cfg.keywords))
         if cfg.wrap:

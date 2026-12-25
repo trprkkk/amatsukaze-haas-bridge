@@ -136,6 +136,40 @@ class TestArguments(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError):
             bridge.normalize_decoding("nucleus")
 
+    def test_transcript_mode_and_speaker_options(self):
+        cli = bridge.parse_args([
+            "in.wav", "--transcript-mode", "intended",
+            "--speaker-labels", "--diarization-model", "my-diar",
+        ])
+        self.assertEqual(cli.inputs, ["in.wav"])
+        self.assertEqual(cli.transcript_mode, "intended")
+        self.assertEqual(cli.speaker_labels, "true")
+        self.assertEqual(cli.diarization_model, "my-diar")
+
+        cli = bridge.parse_args([
+            "in.wav", "--transcript-mode=意図表記",
+            "--speakers=false", "--diarization-model=env-diar",
+        ])
+        self.assertEqual(cli.transcript_mode, "意図表記")
+        self.assertEqual(cli.speaker_labels, "false")
+        self.assertEqual(cli.diarization_model, "env-diar")
+
+        cli = bridge.parse_args(["in.wav", "--speaker-labels", "--no-speaker-labels"])
+        self.assertEqual(cli.speaker_labels, "false")
+        # 次のトークンが真偽値でなければ入力ファイル等を消費しない
+        cli = bridge.parse_args(["in.wav", "--speaker-labels", "--output_dir", "out"])
+        self.assertEqual(cli.speaker_labels, "true")
+        self.assertEqual(cli.output_dir, "out")
+
+        self.assertEqual(bridge.normalize_transcript_mode(""), "")
+        self.assertEqual(bridge.normalize_transcript_mode("auto"), "")
+        self.assertEqual(bridge.normalize_transcript_mode(" VERBATIM "), "verbatim")
+        self.assertEqual(bridge.normalize_transcript_mode("逐語表記"), "verbatim")
+        self.assertEqual(bridge.normalize_transcript_mode("intended"), "intended")
+        self.assertEqual(bridge.normalize_transcript_mode("意図表記"), "intended")
+        with self.assertRaises(bridge.BridgeError):
+            bridge.normalize_transcript_mode("clean")
+
 
 class TestConfig(unittest.TestCase):
     def _clean_env(self):
@@ -282,6 +316,79 @@ keywords_guard = false
             self.assertAlmostEqual(cfg.keywords_alpha, 2.0)
             self.assertIs(cfg.keywords_guard, True)
 
+    def test_transcript_mode_and_speaker_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "haas-whisper.ini")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("""[haas]
+transcript_mode = intended
+speaker_labels = true
+diarization_model = custom-diar
+""")
+            cli = bridge.CliOptions(config=path)
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(cli)
+            self.assertEqual(cfg.transcript_mode, "intended")
+            self.assertIs(cfg.speaker_labels, True)
+            self.assertEqual(cfg.diarization_model, "custom-diar")
+
+            # 日本語のモード名も同じ値に正規化される
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\ntranscript_mode = 逐語表記\nspeaker_labels = false\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                cfg = bridge.load_config(cli)
+            self.assertEqual(cfg.transcript_mode, "verbatim")
+            self.assertIs(cfg.speaker_labels, False)
+            self.assertEqual(cfg.diarization_model, "nemotron-3-diarization")
+
+            # 環境変数が ini より優先
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\ntranscript_mode = intended\nspeaker_labels = false\n"
+                        "diarization_model = ini-diar\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                os.environ["HAAS_BRIDGE_TRANSCRIPT_MODE"] = "逐語"
+                os.environ["HAAS_BRIDGE_SPEAKER_LABELS"] = "1"
+                os.environ["HAAS_BRIDGE_DIARIZATION_MODEL"] = "env-diar"
+                cfg = bridge.load_config(cli)
+            self.assertEqual(cfg.transcript_mode, "verbatim")
+            self.assertIs(cfg.speaker_labels, True)
+            self.assertEqual(cfg.diarization_model, "env-diar")
+
+            # コマンドラインが最優先
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                os.environ["HAAS_BRIDGE_TRANSCRIPT_MODE"] = "verbatim"
+                os.environ["HAAS_BRIDGE_SPEAKER_LABELS"] = "0"
+                cfg = bridge.load_config(bridge.CliOptions(
+                    config=path, transcript_mode="意図", speaker_labels="true",
+                    diarization_model="cli-diar"))
+            self.assertEqual(cfg.transcript_mode, "intended")
+            self.assertIs(cfg.speaker_labels, True)
+            self.assertEqual(cfg.diarization_model, "cli-diar")
+
+    def test_transcript_mode_and_speaker_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "haas-whisper.ini")
+            for body in (
+                    "[haas]\ntranscript_mode = clean\n",
+                    "[haas]\ntranscript_mode = loud\n",
+                    "[haas]\nspeaker_labels = maybe\n"):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(body)
+                with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                    with self.assertRaises(bridge.BridgeError):
+                        bridge.load_config(bridge.CliOptions(config=path))
+
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[haas]\n")
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                os.environ["HAAS_BRIDGE_TRANSCRIPT_MODE"] = "nope"
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.load_config(bridge.CliOptions(config=path))
+            with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.load_config(bridge.CliOptions(
+                        config=path, transcript_mode="nope"))
+
     def test_keywords_validation(self):
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "haas-whisper.ini")
@@ -394,11 +501,115 @@ class TestParsing(unittest.TestCase):
             (6.84, 10.32, "今日は金曜日です。"),
         ])
 
+    def test_asr_tsv_with_speaker_column(self):
+        # speech.cpp の --speakers 形式: FILE<TAB>START<TAB>END<TAB>SPEAKER<TAB>TEXT
+        text = ("file.wav\t1.000\t2.500\t0\tこんにちは\n"
+                "file.wav\t2.600\t3.000\t-\t話者なし\n"
+                "file.wav\t3.100\t4.000\t1\t二番目\n")
+        cues = bridge.parse_asr_stdout(text, 10.0)
+        self.assertEqual(cues, [
+            (1.0, 2.5, "こんにちは", 0),
+            (2.6, 3.0, "話者なし", None),
+            (3.1, 4.0, "二番目", 1),
+        ])
+
     def test_merge_cues(self):
         cfg = bridge.Config()
         cues = [(0.0, 1.0, "あ"), (1.1, 2.0, "い"), (5.0, 6.0, "う")]
         merged = bridge.merge_cues(cues, cfg)
         self.assertEqual(merged, [(0.0, 2.0, "あい"), (5.0, 6.0, "う")])
+
+    def test_merge_cues_respects_speakers(self):
+        cfg = bridge.Config()
+        cues = [
+            (0.0, 1.0, "あ", 0),
+            (1.1, 2.0, "い", 0),
+            (2.2, 3.0, "う", 1),
+            (3.1, 4.0, "え", None),
+            (4.1, 5.0, "お", None),
+            (5.1, 6.0, "か"),
+        ]
+        merged = bridge.merge_cues(cues, cfg)
+        self.assertEqual(merged, [
+            (0.0, 2.0, "あい", 0),
+            (2.2, 3.0, "う", 1),
+            (3.1, 5.0, "えお", None),
+            (5.1, 6.0, "か"),
+        ])
+
+    def test_speaker_label(self):
+        self.assertEqual(bridge.speaker_label(0), "話者1")
+        self.assertEqual(bridge.speaker_label(1), "話者2")
+        self.assertEqual(bridge.speaker_label(10), "話者11")
+        self.assertEqual(bridge.speaker_label(None), "話者不明")
+        self.assertEqual(bridge.speaker_label(-1), "話者不明")
+
+    def test_parse_diarization_segments(self):
+        stdout = (
+            "{\"file\":\"a.wav\",\"segments\":["
+            "{\"start\":2.0,\"end\":3.0,\"speaker\":1},"
+            "{\"start\":1.0,\"end\":2.5,\"speaker\":0},"
+            "{\"start\":4.0,\"end\":3.0,\"speaker\":2},"
+            "{\"start\":5.0,\"end\":6.0,\"speaker\":-1},"
+            "{\"start\":7.0,\"end\":8.0}]}\n")
+        self.assertEqual(bridge.parse_diarization_segments(stdout), [
+            (1.0, 2.5, 0), (2.0, 3.0, 1),
+        ])
+        # 複数行に整形された JSON でも読める
+        pretty = (
+            "{\n  \"file\": \"a.wav\",\n  \"segments\": [\n"
+            "    {\"start\": 0.5, \"end\": 1.5, \"speaker\": 0}\n"
+            "  ]\n}\n")
+        self.assertEqual(bridge.parse_diarization_segments(pretty),
+                         [(0.5, 1.5, 0)])
+        self.assertEqual(bridge.parse_diarization_segments("not json"), [])
+
+    def test_best_speaker_and_attach_speakers(self):
+        segments = [(0.0, 4.0, 0), (2.0, 6.0, 1)]
+        # 同点なら話者番号が小さい方
+        self.assertEqual(bridge.best_speaker_for_cue(1.0, 5.0, segments), 0)
+        self.assertEqual(bridge.best_speaker_for_cue(3.0, 6.0, segments), 1)
+        self.assertIsNone(bridge.best_speaker_for_cue(7.0, 8.0, segments))
+
+        labeled = bridge.attach_speakers(
+            [(1.0, 5.0, "あ"), (7.0, 8.0, "い"), (7.0, 8.0, "う", 2)],
+            segments)
+        self.assertEqual(labeled, [
+            (1.0, 5.0, "あ", 0),
+            (7.0, 8.0, "い", None),
+            (7.0, 8.0, "う", 2),
+        ])
+
+    def test_run_diarization_command(self):
+        stdout = (
+            "{\"file\":\"a.wav\",\"segments\":["
+            "{\"start\":0.5,\"end\":1.5,\"speaker\":0}]}\n")
+        ok = mock.Mock(returncode=0, stdout=stdout, stderr="")
+        cfg = bridge.Config(device="Vulkan0", threads=1)
+        with mock.patch.object(bridge, "run_process", return_value=ok) as rp:
+            segments = bridge.run_diarization("a.wav", "speech.exe", cfg)
+        self.assertEqual(segments, [(0.5, 1.5, 0)])
+        self.assertEqual(rp.call_args[0][0], [
+            "speech.exe", "diarize", "nemotron-3-diarization",
+            "--format", "json", "--device", "Vulkan0", "--threads", "1",
+            "a.wav",
+        ])
+        # モデルなどは設定値を使う
+        cfg.diarization_model = "custom-diar"
+        cfg.device = ""
+        cfg.threads = 0
+        with mock.patch.object(bridge, "run_process", return_value=ok) as rp:
+            bridge.run_diarization("a.wav", "speech.exe", cfg)
+        cmd = rp.call_args[0][0]
+        self.assertEqual(cmd[2], "custom-diar")
+        self.assertNotIn("--device", cmd)
+        self.assertNotIn("--threads", cmd)
+
+        failed = mock.Mock(returncode=1, stdout="", stderr="model not found")
+        with mock.patch.object(bridge, "run_process", return_value=failed):
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge.run_diarization("a.wav", "speech.exe", cfg)
+        self.assertIn("speech.exe pull custom-diar", str(ctx.exception))
 
     def test_fmt_ts(self):
         self.assertEqual(bridge.fmt_ts(3661.234, ","), "01:01:01,234")
@@ -438,6 +649,25 @@ class TestParsing(unittest.TestCase):
                 bridge.run_asr(wav, "speech.exe", cfg2)
             cmd2 = rp2.call_args[0][0]
             self.assertNotIn("--decoding", cmd2)
+
+    def test_run_asr_transcript_mode_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = os.path.join(td, "a.wav")
+            write_tone(wav, [(0.2, 0.0)])
+            ok = mock.Mock(returncode=0, stdout="", stderr="")
+            cfg = bridge.Config(
+                model="haas-ja-v1.5:q8_0", vad_model="silero-vad",
+                transcript_mode="intended", device="Vulkan0", threads=1)
+            with mock.patch.object(bridge, "run_process", return_value=ok) as rp:
+                bridge.run_asr(wav, "speech.exe", cfg)
+            cmd = rp.call_args[0][0]
+            self.assertEqual(cmd[cmd.index("--transcript-mode") + 1], "intended")
+
+            # 未指定なら渡さない (旧モデルや Kanaria でも安全)
+            cfg2 = bridge.Config(model="haas-ja-v1.5:q8_0")
+            with mock.patch.object(bridge, "run_process", return_value=ok) as rp2:
+                bridge.run_asr(wav, "speech.exe", cfg2)
+            self.assertNotIn("--transcript-mode", rp2.call_args[0][0])
 
     def test_split_wav_regions_with_padding(self):
         with tempfile.TemporaryDirectory() as td:
@@ -482,6 +712,7 @@ class TestParsing(unittest.TestCase):
     def test_run_asr_with_keywords(self):
         cfg = bridge.Config(
             model="haas-ja-v1.5:q8_0", vad_model="silero-vad",
+            transcript_mode="intended",
             keywords=["カナリア=カナリア", "音声認識=オンセイニンシキ"],
             keywords_alpha=1.5, keywords_guard=False, device="Vulkan0",
             threads=1)
@@ -508,6 +739,7 @@ class TestParsing(unittest.TestCase):
                              "カナリア=カナリア\n音声認識=オンセイニンシキ")
             self.assertEqual(cmd[cmd.index("--keywords-alpha") + 1], "1.5")
             self.assertIn("--keywords-guard=false", cmd)
+            self.assertEqual(cmd[cmd.index("--transcript-mode") + 1], "intended")
             self.assertEqual(cmd[cmd.index("--format") + 1], "json")
             self.assertNotIn("--timestamps", cmd)
             self.assertNotIn("--vad", cmd)
@@ -533,6 +765,7 @@ class TestParsing(unittest.TestCase):
             cmd = rp.call_args[0][0]
             self.assertNotIn("--keywords-alpha", cmd)
             self.assertNotIn("--keywords-guard", cmd)
+            self.assertNotIn("--transcript-mode", cmd)
             self.assertEqual(cues, [(0.0, 1.5, "カナリア")])
 
     def test_run_asr_with_keywords_batches(self):
@@ -586,6 +819,69 @@ class TestParsing(unittest.TestCase):
             with open(os.path.join(outdir, "input.srt"), encoding="utf-8") as f:
                 self.assertIn("00:00:00,500 --> 00:00:01,000", f.read())
 
+    def test_process_file_speaker_labels(self):
+        with tempfile.TemporaryDirectory() as td:
+            inp = os.path.join(td, "input.wav")
+            write_tone(inp, [(0.2, 0.0)])
+            outdir = os.path.join(td, "out")
+
+            def fake_convert(input_path, wav_path, ffmpeg, highpass_hz, cfg):
+                write_tone(wav_path, [(2.0, 0.0)])
+
+            cfg = bridge.Config(
+                model="haas-ja-v1.5:q8_0", normalize="off",
+                transcript_mode="intended", speaker_labels=True)
+            asr_stdout = ("audio.wav\t0.500\t1.000\tおはよう\n"
+                          "audio.wav\t1.100\t2.000\tこんばんは\n")
+            segments = [(0.0, 1.05, 0), (1.05, 2.0, 1)]
+            with mock.patch.object(bridge, "convert_to_wav", side_effect=fake_convert), \
+                 mock.patch.object(bridge, "run_asr",
+                                   return_value=(asr_stdout, 2.0)) as ra, \
+                 mock.patch.object(bridge, "run_diarization",
+                                   return_value=segments) as rd:
+                n = bridge.process_file(
+                    inp, outdir, ["srt", "vtt", "txt"],
+                    "speech.exe", "ffmpeg.exe", cfg)
+            self.assertEqual(n, 2)
+            self.assertEqual(ra.call_args[0][2].transcript_mode, "intended")
+            rd.assert_called_once()
+            self.assertEqual(rd.call_args[0][2].diarization_model,
+                             "nemotron-3-diarization")
+            with open(os.path.join(outdir, "input.srt"), encoding="utf-8") as f:
+                srt = f.read()
+            with open(os.path.join(outdir, "input.vtt"), encoding="utf-8") as f:
+                vtt = f.read()
+            with open(os.path.join(outdir, "input.txt"), encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("話者1: おはよう", srt)
+            self.assertIn("話者2: こんばんは", srt)
+            self.assertEqual(srt.count(" --> "), 2)  # 話者が違うので結合しない
+            self.assertIn("話者1: おはよう", vtt)
+            self.assertIn("話者2: こんばんは", vtt)
+            self.assertEqual(txt.splitlines(),
+                             ["話者1: おはよう", "話者2: こんばんは"])
+
+    def test_process_file_skips_labels_without_diarization_segments(self):
+        with tempfile.TemporaryDirectory() as td:
+            inp = os.path.join(td, "input.wav")
+            write_tone(inp, [(0.2, 0.0)])
+            outdir = os.path.join(td, "out")
+
+            def fake_convert(input_path, wav_path, ffmpeg, highpass_hz, cfg):
+                write_tone(wav_path, [(1.0, 0.0)])
+
+            cfg = bridge.Config(model="haas-ja-v1.5:q8_0", normalize="off",
+                                speaker_labels=True)
+            with mock.patch.object(bridge, "convert_to_wav", side_effect=fake_convert), \
+                 mock.patch.object(bridge, "run_asr",
+                                   return_value=("audio.wav\t0.0\t1.0\tおはよう\n", 1.0)), \
+                 mock.patch.object(bridge, "run_diarization", return_value=[]):
+                n = bridge.process_file(
+                    inp, outdir, ["txt"], "speech.exe", "ffmpeg.exe", cfg)
+            self.assertEqual(n, 1)
+            with open(os.path.join(outdir, "input.txt"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "おはよう\n")
+
 
 class TestWrapping(unittest.TestCase):
     def test_short_text_unchanged(self):
@@ -635,6 +931,58 @@ class TestWrapping(unittest.TestCase):
                 content = f.read()
             self.assertIn("あ" * 40, content)
             self.assertNotIn("あ" * 20 + "\n" + "あ" * 20, content)
+
+    def test_speaker_label_prefix_and_wrap(self):
+        cfg = bridge.Config()  # wrap=True, max_line_chars=20
+        text = bridge.format_cue_text((0.0, 1.0, "あ" * 40, 0), cfg)
+        lines = text.split("\n")
+        self.assertTrue(lines[0].startswith("話者1: あ"))
+        self.assertGreaterEqual(len(lines), 2)
+        for line in lines:
+            self.assertLessEqual(bridge._text_width(line), 40)
+        # 改行を除けば元のラベルと本文のまま (ラベルが分割されない)
+        self.assertEqual(text.replace("\n", ""), "話者1: " + "あ" * 40)
+        self.assertEqual(bridge.format_cue_text((0.0, 1.0, "短い", 10), cfg),
+                         "話者11: 短い")
+        self.assertEqual(bridge.format_cue_text((0.0, 1.0, "短い", None), cfg),
+                         "話者不明: 短い")
+        nowrap = bridge.Config(wrap=False)
+        self.assertEqual(bridge.format_cue_text((0.0, 1.0, "あ" * 40, 0), nowrap),
+                         "話者1: " + "あ" * 40)
+        # ラベルだけで1行の幅を超える場合もラベル自体は分割しない
+        tiny = bridge.format_cue_text(
+            (0.0, 1.0, "あいうえお", 10), bridge.Config(wrap_max_chars=2))
+        self.assertEqual(tiny.split("\n")[0], "話者11:")
+        self.assertEqual(tiny.replace("\n", ""),
+                         "話者11:あいうえお")
+
+    def test_writers_with_speaker_labels(self):
+        cues = [
+            (0.0, 1.0, "おはよう", 0),
+            (1.0, 2.0, "元気ですか", 1),
+            (2.0, 3.0, "はい", None),
+        ]
+        cfg = bridge.Config()
+        with tempfile.TemporaryDirectory() as td:
+            srt = os.path.join(td, "a.srt")
+            vtt = os.path.join(td, "a.vtt")
+            txt = os.path.join(td, "a.txt")
+            bridge.write_srt(cues, srt, cfg)
+            bridge.write_vtt(cues, vtt, cfg)
+            bridge.write_txt(cues, txt, cfg)
+            with open(srt, encoding="utf-8") as f:
+                srt_text = f.read()
+            with open(vtt, encoding="utf-8") as f:
+                vtt_text = f.read()
+            with open(txt, encoding="utf-8") as f:
+                txt_text = f.read()
+            for expected in ("話者1: おはよう", "話者2: 元気ですか",
+                             "話者不明: はい"):
+                self.assertIn(expected, srt_text)
+                self.assertIn(expected, vtt_text)
+            self.assertEqual(txt_text.splitlines(), [
+                "話者1: おはよう", "話者2: 元気ですか", "話者不明: はい"])
+            self.assertTrue(vtt_text.startswith("WEBVTT\n\n"))
 
 
 class TestNormalization(unittest.TestCase):
